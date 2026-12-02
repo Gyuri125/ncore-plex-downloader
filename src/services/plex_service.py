@@ -27,8 +27,12 @@ class PlexService:
         self.server: Optional["PlexServer"] = None
 
         # Memóriabeli TTL gyorsítótár a has_media lekérdezésekhez (120 mp lejárattal)
-        self._has_media_cache: Dict[Tuple[str, Optional[int]], Tuple[bool, float]] = {}
+        self._has_media_cache: Dict[Tuple[Any, ...], Tuple[bool, float]] = {}
         self._cache_ttl = 120.0
+        self._library_index: Dict[str, Any] = {"imdb": set(), "tmdb": set(), "items": []}
+        self._library_index_loaded: bool = False
+        self._library_index_ts: float = 0.0
+        self._index_ttl: float = 300.0
 
         if token is None:
             self.token = settings.PLEX_TOKEN
@@ -204,6 +208,10 @@ class PlexService:
             return self.connect()
         return False
 
+    @property
+    def is_configured(self) -> bool:
+        return self._is_configured()
+
     def _is_configured(self) -> bool:
         return bool(
             self.server_url
@@ -274,8 +282,58 @@ class PlexService:
             return False
 
     def clear_cache(self):
-        """Kiüríti a meglévő Plex média jelenléti gyorsítótárat."""
+        """Kiüríti a meglévő Plex média jelenléti gyorsítótárat és a könyvtár-indexet."""
         self._has_media_cache.clear()
+        self._library_index = {"imdb": set(), "tmdb": set(), "items": []}
+        self._library_index_loaded = False
+        self._library_index_ts = 0.0
+
+    def preload_library_index(self) -> bool:
+        """
+        Egyszeri gyors könyvtár-index felépítése memóriában (300 mp TTL),
+        hogy a böngésző nézet szűrői és jelvényei O(1) időben, extra hálózati kérés nélkül fussanak.
+        """
+        now = time.time()
+        if self._library_index_loaded and (now - self._library_index_ts) < self._index_ttl:
+            return True
+
+        if not self._is_configured():
+            return False
+        if not self.is_connected() and not self.connect():
+            return False
+
+        try:
+            imdb_ids = set()
+            tmdb_ids = set()
+            items_index = []
+            for sec in self.server.library.sections():
+                if getattr(sec, "type", None) not in ("movie", "show"):
+                    continue
+                try:
+                    sec_items = sec.all()
+                except Exception:
+                    continue
+                for res in sec_items:
+                    p_title = (getattr(res, "title", None) or "").strip().lower()
+                    p_orig = (getattr(res, "originalTitle", None) or "").strip().lower()
+                    p_year = getattr(res, "year", None)
+                    items_index.append((p_title, p_orig, p_year))
+                    for g in getattr(res, "guids", []) or []:
+                        gid = str(getattr(g, "id", "") or "").lower()
+                        if "imdb://" in gid:
+                            imdb_ids.add(gid.split("imdb://", 1)[1].strip())
+                        elif "tmdb://" in gid:
+                            tmdb_part = gid.split("tmdb://", 1)[1].strip()
+                            if tmdb_part.isdigit():
+                                tmdb_ids.add(int(tmdb_part))
+
+            self._library_index = {"imdb": imdb_ids, "tmdb": tmdb_ids, "items": items_index}
+            self._library_index_loaded = True
+            self._library_index_ts = now
+            return True
+        except Exception as e:
+            logger.debug(f"Plex könyvtár-index betöltési figyelmeztetés: {e}")
+            return False
 
     def refresh_movies(self) -> bool:
         """Kifejezetten a filmek szekció frissítése."""
@@ -286,19 +344,25 @@ class PlexService:
         return self.refresh_library(media_type="show")
 
     def has_media(
-        self, title: str, year: Optional[int] = None, alt_title: Optional[str] = None
+        self,
+        title: str,
+        year: Optional[int] = None,
+        alt_title: Optional[str] = None,
+        imdb_id: Optional[str] = None,
+        tmdb_id: Optional[int] = None,
     ) -> bool:
         """
         Ellenőrzi, hogy a film vagy sorozat már szerepel-e a Plex könyvtárban.
-        Támogatja az elsődleges magyar és az alternatív/angol/eredeti cím szerinti egyeztetést is.
-        Memóriabeli TTL gyorsítótárral van ellátva (120 mp), így kártyák kirajzolásakor
-        nem indít külön hálózati kérést, hanem azonnal, 0.001 ms alatt visszaadja az eredményt.
+        Támogatja az elsődleges magyar és az alternatív/angol/eredeti cím szerinti egyeztetést,
+        valamint az IMDb/TMDB ID egyezést (ha a könyvtár-index elő van töltve).
+        Memóriabeli TTL gyorsítótárral van ellátva (120 mp).
         """
-        if not title and not alt_title:
+        if not title and not alt_title and not imdb_id and not tmdb_id:
             return False
 
         clean_title = (title or "").strip().lower()
         clean_alt = (alt_title or "").strip().lower()
+        clean_imdb = (imdb_id or "").strip().lower()
         cache_key = (clean_title, clean_alt, year)
         now = time.time()
 
@@ -306,6 +370,30 @@ class PlexService:
             res_val, timestamp = self._has_media_cache[cache_key]
             if now - timestamp < self._cache_ttl:
                 return res_val
+
+        # Ha előzetesen felépült a könyvtár-index, 0 hálózati kéréssel válaszolunk
+        if self._library_index_loaded and (now - self._library_index_ts) < self._index_ttl:
+            found_idx = False
+            if clean_imdb and clean_imdb in self._library_index.get("imdb", set()):
+                found_idx = True
+            elif tmdb_id and tmdb_id in self._library_index.get("tmdb", set()):
+                found_idx = True
+            else:
+                for p_title, p_orig, p_year in self._library_index.get("items", []):
+                    matches = (
+                        (clean_title and (p_title == clean_title or p_orig == clean_title))
+                        or (clean_alt and (p_title == clean_alt or p_orig == clean_alt))
+                    )
+                    if matches:
+                        if year and p_year:
+                            if abs(p_year - year) <= 1:
+                                found_idx = True
+                                break
+                        else:
+                            found_idx = True
+                            break
+            self._has_media_cache[cache_key] = (found_idx, now)
+            return found_idx
 
         if not self._is_configured():
             return False
@@ -406,6 +494,7 @@ class PlexService:
                         "file_paths": file_paths,
                         "last_viewed_at": last_v_str,
                         "view_count": getattr(m, "viewCount", 1),
+                        "server": "Plex",
                     })
 
             watched_items.sort(key=lambda x: x["size_bytes"], reverse=True)
@@ -433,6 +522,7 @@ class PlexService:
                     "title": getattr(s, "title", "Média"),
                     "state": getattr(p_obj, "state", "playing") if p_obj else "playing",
                     "bandwidth": getattr(s, "bandwidth", None),
+                    "server": "Plex",
                 })
             return active
         except Exception as e:

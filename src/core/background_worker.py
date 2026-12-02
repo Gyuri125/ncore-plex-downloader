@@ -32,11 +32,14 @@ class BackgroundWorker:
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._known_organized_tasks: Set[str] = set()
+        self._known_ai_subtitled_tasks: Set[str] = set()
 
-        # Kezdetben már rendezett feladatok feljegyzése, hogy ne küldjön újra értesítést a régiekre
+        # Kezdetben már rendezett / AI-feliratozott feladatok feljegyzése
         for t_id, task in self.orchestrator._tasks.items():
             if task.get("plex_organized", False):
                 self._known_organized_tasks.add(t_id)
+            if task.get("ai_subtitle_status") == "completed":
+                self._known_ai_subtitled_tasks.add(t_id)
 
     def _run_loop(self):
         logger.info(f"Háttérfolyamat (Background Worker) elindult. Ciklusidő: {self.interval}s")
@@ -48,20 +51,36 @@ class BackgroundWorker:
                 # 1. Letöltési feladatok és HnR felügyelete, Plexbe rendezés
                 self.orchestrator.check_and_process_tasks()
 
-                # 2. Újonnan Plexbe került feladatok detektálása és értesítés küldése
+                # 2. Újonnan médiakönyvtárba került feladatok detektálása és értesítés küldése
+                from src.services.media_server_manager import MediaServerManager
+                ms_mgr = getattr(self.orchestrator, "media_server", None)
+                srv_label = ms_mgr.display_label() if isinstance(ms_mgr, MediaServerManager) else "Plex"
+
                 for t_id, task in self.orchestrator._tasks.items():
                     if task.get("plex_organized", False) and t_id not in self._known_organized_tasks:
                         self._known_organized_tasks.add(t_id)
                         m_item = task.get("media_item", {})
                         title = m_item.get("title_hu") or m_item.get("title_en") or "Média"
                         year = f" ({m_item.get('year')})" if m_item.get("year") else ""
-                        msg = f"'{title}{year}' sikeresen letöltődött és elérhető a TV-n a Plexben!"
+                        msg = f"'{title}{year}' sikeresen letöltődött és elérhető a TV-n ({srv_label})!"
                         logger.info(f"Értesítés küldése kész médiafájlról: {msg}")
 
                         if self.tray_service:
                             self.tray_service.notify(
-                                title="🎉 Film letöltve és Plexbe rendezve!",
+                                title=f"Film letöltve és kész ({srv_label})!",
                                 message=msg,
+                            )
+
+                    if task.get("ai_subtitle_status") == "completed" and t_id not in self._known_ai_subtitled_tasks:
+                        self._known_ai_subtitled_tasks.add(t_id)
+                        m_item = task.get("media_item", {})
+                        title = m_item.get("title_hu") or m_item.get("title_en") or "Média"
+                        ai_msg = f"'{title}' idegen nyelvű felirata magyarra fordítva (Gemini-AI_plexfordító) és frissítve ({srv_label})!"
+                        logger.info(f"AI felirat elkészült (Windows Toast értesítés): {ai_msg}")
+                        if self.tray_service:
+                            self.tray_service.notify(
+                                title="AI Magyar Felirat Elkészült!",
+                                message=ai_msg,
                             )
 
                 # 3. Tálcaikon tooltip frissítése valós idejű adatokkal
@@ -127,20 +146,26 @@ class BackgroundWorker:
                                     message=msg,
                                 )
 
-                # 5. Okos Sávszélesség-Ütemező a Plex Aktív Lejátszásai Alapján (Plex-Aware Throttling)
-                if hasattr(self.orchestrator, "plex_service"):
+                # 5. Okos Sávszélesség-Ütemező az Aktív Lejátszások Alapján (Plex & Jellyfin Aware Throttling)
+                if hasattr(self.orchestrator, "media_server") or hasattr(self.orchestrator, "plex_service"):
                     try:
-                        is_playing = self.orchestrator.plex_service.has_active_playback()
+                        from src.services.media_server_manager import MediaServerManager
+                        ms = getattr(self.orchestrator, "media_server", None)
+                        is_playing = (
+                            ms.has_active_playback()
+                            if isinstance(ms, MediaServerManager)
+                            else self.orchestrator.plex_service.has_active_playback()
+                        )
                         if is_playing and not getattr(self, "_plex_throttled", False):
-                            logger.info("🎬 Plex aktív lejátszás észlelve! qBittorrent sebességkorlátozás bekapcsolva (akadozásmentes 4K streaminghez)...")
+                            logger.info("Médiaszerver aktív lejátszás észlelve! qBittorrent sebességkorlátozás bekapcsolva (akadozásmentes 4K streaminghez)...")
                             self.orchestrator.torrent_service.set_speed_limits(download_limit_kbs=5000, upload_limit_kbs=1000)
                             self._plex_throttled = True
                         elif not is_playing and getattr(self, "_plex_throttled", False):
-                            logger.info("🎬 Plex lejátszás befejeződött. qBittorrent sebességkorlát feloldva (teljes sebesség visszaállítva)!")
+                            logger.info("Aktív lejátszás befejeződött. qBittorrent sebességkorlát feloldva (teljes sebesség visszaállítva)!")
                             self.orchestrator.torrent_service.set_speed_limits(download_limit_kbs=0, upload_limit_kbs=0)
                             self._plex_throttled = False
                     except Exception as throt_err:
-                        logger.debug(f"Plex sávszélesség-szabályozási figyelmeztetés: {throt_err}")
+                        logger.debug(f"Médiaszerver sávszélesség-szabályozási figyelmeztetés: {throt_err}")
 
                 # 6. Ideiglenes fájlok automatikus karbantartása (~2 óránként)
                 self._cleanup_counter = getattr(self, "_cleanup_counter", 0) + 1

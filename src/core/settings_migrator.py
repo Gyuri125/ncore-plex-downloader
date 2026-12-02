@@ -65,14 +65,21 @@ def is_valuable_setting(key: str, val: Optional[str]) -> bool:
 
     # Placeholder sablonértékek kiszűrése (hogy az új verzió sablonja ne írja felül a korábbi adatokat)
     placeholders = {
+        "felhasznaloneved",
+        "jelszavad",
         "your_ncore_username",
         "your_ncore_password",
         "your_ncore_passkey",
+        "ide_ird_a_tmdb_api_kulcsodat",
         "your_tmdb_api_key",
+        "ide_ird_a_plex_tokent",
         "your_plex_token",
+        "ide_ird_a_jellyfin_api_kulcsot",
+        "your_jellyfin_api_key",
         "your_opensubtitles_api_key",
         "your_opensubtitles_username",
         "your_opensubtitles_password",
+        "your_gemini_or_openai_api_key_here",
     }
     if val.lower() in placeholders:
         return False
@@ -301,8 +308,16 @@ def migrate_and_preserve_settings(
     if log_cb:
         log_cb("Meglévő felhasználói beállítások migrálása és megőrzése sikeres!", "OK")
         important_keys = [
+            ("MEDIA_SERVER_MODE", "Médiaszerver Üzemmód", False),
             ("PLEX_TOKEN", "Plex Médiaszerver Token", True),
             ("PLEX_SERVER_URL", "Plex Szerver URL", False),
+            ("JELLYFIN_SERVER_URL", "Jellyfin Szerver URL", False),
+            ("JELLYFIN_API_KEY", "Jellyfin API Kulcs", True),
+            ("JELLYFIN_USER_ID", "Jellyfin Felhasználó ID", False),
+            ("AI_SUBTITLER_PATH", "Gemini AI Feliratfordító mappa", False),
+            ("AI_SUBTITLER_PROVIDER", "AI Fordító szolgáltató", False),
+            ("AI_SUBTITLER_MODEL", "AI Fordító modell", False),
+            ("AI_SUBTITLER_API_KEY", "AI Fordító API Kulcs", True),
             ("NCORE_USERNAME", "nCore Felhasználónév", False),
             ("NCORE_PASSWORD", "nCore Jelszó", True),
             ("TMDB_API_KEY", "TMDB API kulcs", True),

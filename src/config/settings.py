@@ -63,13 +63,53 @@ class Settings(BaseSettings):
     OPENSUBTITLES_USERNAME: Optional[str] = Field(default=None, description="OpenSubtitles felhasználónév")
     OPENSUBTITLES_PASSWORD: Optional[str] = Field(default=None, description="OpenSubtitles jelszó")
 
+    # Gemini AI Feliratfordító Integráció (Gemini-AI_plexfordító / PlexSubtitler)
+    AI_SUBTITLER_ENABLED: bool = Field(default=True, description="Gemini-AI_plexfordító integráció engedélyezése")
+    AI_SUBTITLER_PATH: Path = Field(
+        default_factory=lambda: Path("C:/Users/gyuri/PycharmProjects/Gemini-AI_plexfordító"),
+        description="Gemini-AI_plexfordító projekt mappa",
+    )
+    AI_SUBTITLER_AUTO_FALLBACK: bool = Field(
+        default=True,
+        description="Automatikus AI feliratfordítás, ha a 3 magyar feliratoldalon nincs találat",
+    )
+    AI_SUBTITLER_ALLOW_WHISPER_STT: bool = Field(
+        default=False,
+        description="Automatikus Whisper hangfelismerés engedélyezése, ha angol felirat sincs",
+    )
+    AI_SUBTITLER_PROVIDER: str = Field(
+        default="auto",
+        description="LLM szolgáltató: auto, google, openai, ollama",
+    )
+    AI_SUBTITLER_MODEL: Optional[str] = Field(
+        default=None,
+        description="LLM modell neve (pl. gemini-2.0-flash, gpt-4o-mini)",
+    )
+    AI_SUBTITLER_API_KEY: Optional[str] = Field(
+        default=None,
+        description="Gemini vagy OpenAI API kulcs",
+    )
+    AI_SUBTITLER_BASE_URL: Optional[str] = Field(
+        default=None,
+        description="Lokális Ollama / OpenAI kompatibilis URL",
+    )
+
+    # Médiaszerver Választó (Plex / Jellyfin / Mindkettő)
+    MEDIA_SERVER_MODE: str = Field(default="both", description="Médiaszerver mód: plex, jellyfin vagy both (mindkettő)")
+
     # Plex Médiaszerver Integráció
     PLEX_SERVER_URL: str = Field(default="http://localhost:32400", description="Plex szerver URL")
     PLEX_TOKEN: Optional[str] = Field(default=None, description="Plex X-Plex-Token")
     AUTO_REFRESH_PLEX: bool = Field(default=True, description="Automatikus Plex könyvtárfrissítés")
 
+    # Jellyfin Médiaszerver Integráció
+    JELLYFIN_SERVER_URL: str = Field(default="http://localhost:8096", description="Jellyfin szerver URL")
+    JELLYFIN_API_KEY: Optional[str] = Field(default=None, description="Jellyfin API kulcs vagy AccessToken")
+    JELLYFIN_USER_ID: Optional[str] = Field(default=None, description="Jellyfin felhasználó azonosító (opcionális)")
+    AUTO_REFRESH_JELLYFIN: bool = Field(default=True, description="Automatikus Jellyfin könyvtárfrissítés")
+
     # Alkalmazás és WebUI
-    APP_VERSION: str = Field(default="2.0.0", description="Alkalmazás verzió száma")
+    APP_VERSION: str = Field(default="2.1.0", description="Alkalmazás verzió száma")
     APP_HOST: str = Field(default="0.0.0.0", description="WebUI hoszt (0.0.0.0 esetén helyi hálózaton is elérhető)")
     APP_PORT: int = Field(default=8501, description="WebUI port")
     DEBUG_MODE: bool = Field(default=False, description="Részletes hibakeresési mód")

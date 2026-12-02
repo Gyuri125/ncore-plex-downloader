@@ -90,6 +90,40 @@ class DiagnosticService:
             "details": plex_info,
         }
 
+        # 5. Jellyfin ellenőrzés
+        jf_ok = False
+        jf_info = "Nincs konfigurálva vagy nem érhető el"
+        try:
+            jf_svc = getattr(self.orchestrator, "jellyfin_service", None) if self.orchestrator else None
+            if jf_svc is not None and getattr(jf_svc, "is_configured", False):
+                if jf_svc.is_connected() or jf_svc.connect():
+                    jf_ok = True
+                    folders = [f.get("Name", "") for f in jf_svc.get_library_folders() if f.get("Name")]
+                    libs_txt = f", Könyvtárak: {', '.join(folders)}" if folders else ""
+                    jf_info = f"Csatlakozva ({jf_svc.server_name or 'Jellyfin'}){libs_txt}"
+                else:
+                    jf_info = "Nem érhető el"
+        except Exception as e:
+            jf_info = str(e)
+
+        health["services"]["jellyfin"] = {
+            "server_url": getattr(self.settings, "JELLYFIN_SERVER_URL", "http://localhost:8096"),
+            "has_api_key": bool(getattr(self.settings, "JELLYFIN_API_KEY", None)),
+            "connected": jf_ok,
+            "details": jf_info,
+        }
+        health["media_server_mode"] = getattr(self.settings, "MEDIA_SERVER_MODE", "both")
+
+        # 6. Gemini AI Feliratfordító ellenőrzés
+        try:
+            ai_svc = getattr(self.orchestrator, "ai_subtitle_service", None) if self.orchestrator else None
+            if ai_svc is None:
+                from src.services.ai_subtitle_service import AISubtitleService
+                ai_svc = AISubtitleService()
+            health["services"]["ai_subtitler"] = ai_svc.get_status_summary()
+        except Exception as e:
+            health["services"]["ai_subtitler"] = {"enabled": False, "ready": False, "error": str(e)}
+
         return health
 
     def run_search_diagnostic(self, query: str) -> Dict[str, Any]:

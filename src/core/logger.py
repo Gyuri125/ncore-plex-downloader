@@ -63,8 +63,21 @@ def setup_logging(project_root: Path = None):
     except Exception as e:
         sys.stderr.write(f"Nem sikerült a memória log sink hozzáadása: {e}\n")
 
+    # Perzisztens Hiba-Backlog sink (WARNING, ERROR, CRITICAL incidensek mentése)
+    try:
+        from src.core.error_backlog import get_error_backlog
+        backlog = get_error_backlog()
+        logger.add(
+            backlog.loguru_sink,
+            level="WARNING",
+            enqueue=False,
+        )
+    except Exception as e:
+        if sys.stderr:
+            sys.stderr.write(f"Nem sikerült a hiba-backlog sink hozzáadása: {e}\n")
+
     _INITIALIZED = True
-    logger.info("Naplózó rendszer inicializálva (Fájl + Memória).")
+    logger.info("Naplózó rendszer inicializálva (Fájl + Memória + Hiba-Backlog).")
 
 
 def get_recent_logs(limit: int = 150) -> List[str]:

@@ -285,12 +285,25 @@ class WatchlistSyncService:
             except Exception:
                 pass
 
-            # 2. Ellenőrzés a Plex könyvtárban
-            in_plex = orchestrator.plex_service.has_media(
-                media_item.title_hu,
-                media_item.year,
-                alt_title=media_item.title_en,
-            )
+            # 2. Ellenőrzés az aktív médiaszerverek (Plex / Jellyfin) könyvtárában
+            from src.services.media_server_manager import MediaServerManager
+            ms = getattr(orchestrator, "media_server", None)
+            if isinstance(ms, MediaServerManager):
+                in_plex = ms.has_media(
+                    media_item.title_hu,
+                    media_item.year,
+                    alt_title=media_item.title_en,
+                    imdb_id=media_item.imdb_id,
+                    tmdb_id=media_item.tmdb_id,
+                )
+                srv_label = ms.display_label()
+            else:
+                in_plex = orchestrator.plex_service.has_media(
+                    media_item.title_hu,
+                    media_item.year,
+                    alt_title=media_item.title_en,
+                )
+                srv_label = "Plex"
 
             if in_plex:
                 plex_count += 1
@@ -300,7 +313,7 @@ class WatchlistSyncService:
                     "year": media_item.year,
                     "poster_url": media_item.poster_url,
                     "status": "already_in_plex",
-                    "status_label": "🍿 Már a Plexben van",
+                    "status_label": f"Már elérhető ({srv_label})",
                     "status_color": "#38bdf8",
                 })
                 continue

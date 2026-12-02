@@ -59,10 +59,11 @@ class TrayService:
         web_url: str = "http://localhost:8501",
         on_exit: Optional[Callable[[], None]] = None,
         on_refresh_plex: Optional[Callable[[], bool]] = None,
+        on_refresh_media: Optional[Callable[[], bool]] = None,
     ):
         self.web_url = web_url
         self.on_exit = on_exit
-        self.on_refresh_plex = on_refresh_plex
+        self.on_refresh_plex = on_refresh_media or on_refresh_plex
         self.icon: Optional["pystray.Icon"] = None
         self._thread: Optional[threading.Thread] = None
 
@@ -89,6 +90,14 @@ class TrayService:
         except Exception as e:
             logger.error(f"Hiba a Plex megnyitásakor: {e}")
 
+    def open_jellyfin(self, *args):
+        """Megnyitja a Jellyfin szerver felületét."""
+        settings = get_settings()
+        try:
+            webbrowser.open(getattr(settings, "JELLYFIN_SERVER_URL", "http://localhost:8096"))
+        except Exception as e:
+            logger.error(f"Hiba a Jellyfin megnyitásakor: {e}")
+
     def open_folder(self, path: Path):
         """Megnyit egy mappát a Windows Fájlkezelőben."""
         try:
@@ -100,18 +109,18 @@ class TrayService:
             logger.error(f"Hiba a mappa megnyitásakor ({path}): {e}")
 
     def trigger_plex_refresh(self, *args):
-        """Frissíti a Plex könyvtárat a tálcáról és értesítést ad."""
+        """Frissíti az aktív médiaszerverek (Plex / Jellyfin) könyvtárait a tálcáról és értesítést ad."""
         success = False
         if self.on_refresh_plex:
             try:
                 success = bool(self.on_refresh_plex())
             except Exception as e:
-                logger.error(f"Hiba a Plex frissítésekor: {e}")
+                logger.error(f"Hiba a médiaszerver könyvtár frissítésekor: {e}")
 
         if success:
-            self.notify("Plex Médiaszerver", "A Plex könyvtárak frissítése sikeresen elindult!")
+            self.notify("Médiaszerver", "A médiakönyvtárak frissítése sikeresen elindult!")
         else:
-            self.notify("Plex Médiaszerver", "A Plex szerver nem válaszolt. Ellenőrizd a beállításokat!")
+            self.notify("Médiaszerver", "A médiaszerver nem válaszolt. Ellenőrizd a beállításokat!")
 
     def exit_app(self, *args):
         """Leállítja a tálcaikont és az alkalmazást."""
@@ -154,21 +163,35 @@ class TrayService:
 
     def _build_menu(self) -> "pystray.Menu":
         settings = get_settings()
+        mode = str(getattr(settings, "MEDIA_SERVER_MODE", "both") or "both").lower()
 
-        return pystray.Menu(
+        menu_items = [
             pystray.MenuItem(
                 "🌐 Webes felület megnyitása",
                 self.open_web,
-                default=True,  # Duplakattintásra ez fut le
+                default=True,
             ),
             pystray.MenuItem(
                 "📥 qBittorrent megnyitása",
                 self.open_qbittorrent,
             ),
-            pystray.MenuItem(
-                "🍿 Plex Web megnyitása",
-                self.open_plex,
-            ),
+        ]
+        if mode in ("plex", "both"):
+            menu_items.append(
+                pystray.MenuItem(
+                    "🍿 Plex Web megnyitása",
+                    self.open_plex,
+                )
+            )
+        if mode in ("jellyfin", "both"):
+            menu_items.append(
+                pystray.MenuItem(
+                    "🟣 Jellyfin Web megnyitása",
+                    self.open_jellyfin,
+                )
+            )
+
+        menu_items.extend([
             pystray.Menu.SEPARATOR,
             pystray.MenuItem(
                 "📁 Mappák megnyitása",
@@ -178,17 +201,17 @@ class TrayService:
                         lambda: self.open_folder(settings.DOWNLOAD_TEMP_DIR),
                     ),
                     pystray.MenuItem(
-                        "🎬 Plex Filmek mappa",
+                        "🎬 Média Filmek mappa",
                         lambda: self.open_folder(settings.PLEX_MOVIES_DIR),
                     ),
                     pystray.MenuItem(
-                        "📺 Plex Sorozatok mappa",
+                        "📺 Média Sorozatok mappa",
                         lambda: self.open_folder(settings.PLEX_SERIES_DIR),
                     ),
                 ),
             ),
             pystray.MenuItem(
-                "🔄 Plex könyvtár frissítése",
+                "🔄 Médiaszerver könyvtár frissítése",
                 self.trigger_plex_refresh,
             ),
             pystray.Menu.SEPARATOR,
@@ -196,7 +219,8 @@ class TrayService:
                 "❌ Kilépés és Leállítás",
                 self.exit_app,
             ),
-        )
+        ])
+        return pystray.Menu(*menu_items)
 
     def start(self, blocking: bool = False):
         """

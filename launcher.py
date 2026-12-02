@@ -278,7 +278,7 @@ def main():
     tray = TrayService(
         web_url=target_url,
         on_exit=cleanup_and_exit,
-        on_refresh_plex=lambda: orchestrator.plex_service.refresh_library(),
+        on_refresh_media=lambda: orchestrator.media_server.refresh_library(),
     )
     tray_ref[0] = tray
 

@@ -98,42 +98,78 @@ class TMDBService:
     def _execute_search_queries(
         self, queries_to_run: List[str], candidates: dict[int, tuple[dict, MediaType]]
     ) -> None:
-        """Lefuttatja a keresési lekérdezéseket a multi, tv és movie végpontokon."""
-        endpoints = [
-            (f"{self.BASE_URL}/search/multi", "multi"),
-            (f"{self.BASE_URL}/search/tv", "tv"),
-            (f"{self.BASE_URL}/search/movie", "movie"),
-        ]
-        for q in queries_to_run:
-            for endpoint, mode in endpoints:
-                params = {
-                    "api_key": self.api_key,
-                    "query": q,
-                    "language": self.language,
-                    "include_adult": "false",
-                    "page": 1,
-                }
-                try:
-                    response = self.client.get(endpoint, params=params)
-                    if response.status_code != 200:
+        """
+        Lefuttatja a keresési lekérdezéseket optimalizált sorrendben:
+        1. Elsőként /search/multi az elsődleges kifejezésre — pontos egyezésnél azonnal megáll.
+        2. További variációk párhuzamosan (/search/multi).
+        3. Csak ha egyáltalán nincs találat, fallback /search/tv és /search/movie végpontokra.
+        """
+        from concurrent.futures import ThreadPoolExecutor
+
+        if not queries_to_run:
+            return
+
+        def _fetch_endpoint(endpoint: str, mode: str, q: str) -> List[tuple[int, dict, MediaType]]:
+            params = {
+                "api_key": self.api_key,
+                "query": q,
+                "language": self.language,
+                "include_adult": "false",
+                "page": 1,
+            }
+            found_items: List[tuple[int, dict, MediaType]] = []
+            try:
+                response = self.client.get(endpoint, params=params)
+                if response.status_code != 200:
+                    return found_items
+                raw_items = (response.json() or {}).get("results", [])
+                for item in raw_items:
+                    media_type_str = mode if mode in ("movie", "tv") else item.get("media_type")
+                    if media_type_str not in ("movie", "tv"):
                         continue
-                    data = response.json()
-                    raw_items = data.get("results", [])
+                    tmdb_id = item.get("id")
+                    if not tmdb_id:
+                        continue
+                    media_type = MediaType.MOVIE if media_type_str == "movie" else MediaType.TV
+                    found_items.append((tmdb_id, item, media_type))
+            except Exception as e:
+                logger.debug(f"Keresési hiba ({endpoint}): {e}")
+            return found_items
 
-                    for item in raw_items:
-                        media_type_str = mode if mode in ("movie", "tv") else item.get("media_type")
-                        if media_type_str not in ("movie", "tv"):
-                            continue
+        def _merge(hits: List[tuple[int, dict, MediaType]]) -> None:
+            for tmdb_id, item, media_type in hits:
+                if tmdb_id not in candidates:
+                    candidates[tmdb_id] = (item, media_type)
 
-                        tmdb_id = item.get("id")
-                        if not tmdb_id or tmdb_id in candidates:
-                            continue
+        multi_url = f"{self.BASE_URL}/search/multi"
+        primary_q = queries_to_run[0]
+        primary_q_l = primary_q.strip().lower()
 
-                        media_type = MediaType.MOVIE if media_type_str == "movie" else MediaType.TV
-                        candidates[tmdb_id] = (item, media_type)
+        # A) Elsődleges /search/multi hívás (korai kilépés pontos egyezésnél)
+        _merge(_fetch_endpoint(multi_url, "multi", primary_q))
+        if candidates:
+            for item, _ in candidates.values():
+                t1 = (item.get("title") or item.get("name") or "").strip().lower()
+                t2 = (item.get("original_title") or item.get("original_name") or "").strip().lower()
+                if primary_q_l and (t1 == primary_q_l or t2 == primary_q_l):
+                    return
 
-                except Exception as e:
-                    logger.debug(f"Keresési hiba ({endpoint}): {e}")
+        # B) Másodlagos variációk párhuzamosan (/search/multi)
+        extra_queries = [q for q in queries_to_run[1:5] if q and q.strip()]
+        if extra_queries:
+            with ThreadPoolExecutor(max_workers=min(4, len(extra_queries))) as executor:
+                for hits in executor.map(lambda q: _fetch_endpoint(multi_url, "multi", q), extra_queries):
+                    _merge(hits)
+
+        # C) Fallback /search/tv és /search/movie végpontokra, ha a /multi üres maradt
+        if not candidates:
+            fallback_tasks = []
+            for q in queries_to_run[:2]:
+                fallback_tasks.append((f"{self.BASE_URL}/search/tv", "tv", q))
+                fallback_tasks.append((f"{self.BASE_URL}/search/movie", "movie", q))
+            with ThreadPoolExecutor(max_workers=min(4, len(fallback_tasks))) as executor:
+                for hits in executor.map(lambda t: _fetch_endpoint(t[0], t[1], t[2]), fallback_tasks):
+                    _merge(hits)
 
     def _prune_caches(self):
         """Kordában tartja a memóriabeli gyorsítótárak méretét 24/7 futás esetén."""

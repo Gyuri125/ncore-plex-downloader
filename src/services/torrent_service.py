@@ -44,6 +44,8 @@ class TorrentService:
         self.client: Optional["qbittorrentapi.Client"] = None
         self._last_failed_connect = 0.0
         self._consecutive_failures = 0
+        self._recent_status_map: Dict[str, tuple[Dict[str, Any], float]] = {}
+        self._status_cache_ttl: float = 1.5
 
     @staticmethod
     def find_qbittorrent_exe() -> Optional[Path]:
@@ -290,6 +292,7 @@ class TorrentService:
                         break
 
             # Feltöltési mód kivédése: ellenőrizzük és javítjuk ha véletlenül feltöltési módba került
+            self._recent_status_map.clear()
             if target_hash:
                 self.fix_stuck_upload_mode(target_hash)
                 return target_hash
@@ -350,6 +353,7 @@ class TorrentService:
                             pass
 
                         fixed_torrents.append(t.name)
+                        self._recent_status_map.pop(t.hash, None)
                         logger.info(f"Sikeresen javítva: '{t.name}' átállítva aktív letöltésre!")
 
         except Exception as exc:
@@ -363,6 +367,12 @@ class TorrentService:
         """
         if not torrent_hash or not str(torrent_hash).strip() or str(torrent_hash).upper() == "OK":
             return None
+
+        cached = self._recent_status_map.get(torrent_hash)
+        if cached is not None:
+            cached_data, cached_ts = cached
+            if (time.time() - cached_ts) < self._status_cache_ttl:
+                return cached_data
 
         if not self._ensure_connected():
             return None
@@ -384,7 +394,7 @@ class TorrentService:
                 or getattr(t, "amount_left", 1) == 0
             )
 
-            return {
+            status_dict = {
                 "hash": t.hash,
                 "name": t.name,
                 "state": t.state,
@@ -398,6 +408,8 @@ class TorrentService:
                 "save_path": Path(t.save_path) if t.save_path else None,
                 "content_path": Path(t.content_path) if t.content_path else None,
             }
+            self._recent_status_map[torrent_hash] = (status_dict, time.time())
+            return status_dict
 
         except Exception as e:
             logger.error(f"Hiba a torrent állapot lekérésekor ({torrent_hash}): {str(e)}")
@@ -455,6 +467,7 @@ class TorrentService:
                 logger.info(f"Torrent leállítása (szüneteltetése): {status['name']}")
                 self.client.torrents_pause(torrent_hashes=torrent_hash)
                 action_taken = "paused"
+            self._recent_status_map.pop(torrent_hash, None)
 
             return {
                 "compliant": True,
@@ -488,6 +501,7 @@ class TorrentService:
                     torrents = self.client.torrents_info()
 
             results = []
+            now = time.time()
 
             for t in torrents:
                 prog = getattr(t, "progress", 0.0)
@@ -500,7 +514,7 @@ class TorrentService:
                     or state in ("uploading", "pausedUP", "stalledUP", "forcedUP", "queuedUP", "checkingUP")
                     or getattr(t, "amount_left", 1) == 0
                 )
-                results.append({
+                entry = {
                     "hash": t.hash,
                     "name": t.name,
                     "state": state,
@@ -513,7 +527,10 @@ class TorrentService:
                     "eta_seconds": getattr(t, "eta", 0),
                     "save_path": Path(t.save_path) if getattr(t, "save_path", None) else None,
                     "content_path": Path(t.content_path) if getattr(t, "content_path", None) else None,
-                })
+                }
+                if t.hash:
+                    self._recent_status_map[t.hash] = (entry, now)
+                results.append(entry)
             return results
 
         except Exception as e:

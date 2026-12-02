@@ -1,4 +1,6 @@
 import json
+import threading
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
@@ -15,6 +17,9 @@ from src.core.audio_radar import AudioRadarManager
 from src.core.watchlist import WatchlistManager
 from src.core.watchlist_sync import WatchlistSyncService
 from src.models.media import MediaItem, MediaType, TorrentRelease
+from src.services.ai_subtitle_service import AISubtitleService
+from src.services.jellyfin_service import JellyfinService
+from src.services.media_server_manager import MediaServerManager
 from src.services.ncore_service import NcoreService
 from src.services.plex_service import PlexService
 from src.services.subtitle_service import SubtitleService
@@ -45,7 +50,10 @@ class Orchestrator:
         self.ncore_service = NcoreService()
         self.torrent_service = TorrentService()
         self.subtitle_service = SubtitleService()
+        self._ai_subtitle_service = AISubtitleService(subtitle_service=self.subtitle_service)
         self.plex_service = PlexService()
+        self.jellyfin_service = JellyfinService()
+        self.media_server = MediaServerManager(orchestrator=self)
         self.organizer = MediaOrganizer()
         self.watchlist = WatchlistManager()
         self._radar = MovieRadarManager()
@@ -54,6 +62,9 @@ class Orchestrator:
         self._audio_radar = AudioRadarManager()
         self.watchlist_sync = WatchlistSyncService()
         self.autostart = AutostartManager()
+        self._process_lock = threading.RLock()
+        self._live_dl_cache: tuple[float, List[Dict[str, Any]]] = (0.0, [])
+        self._last_bg_process_ts: float = 0.0
 
         # Mappák előkészítése biztonságosan (ne omoljon össze ha a meghajtó még nincs csatlakoztatva)
         self.STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
@@ -112,6 +123,17 @@ class Orchestrator:
     @audio_radar.setter
     def audio_radar(self, value: AudioRadarManager):
         self._audio_radar = value
+
+    @property
+    def ai_subtitle_service(self) -> AISubtitleService:
+        """Biztosítja a Gemini AI feliratkezelő szolgáltatás elérését."""
+        if not hasattr(self, "_ai_subtitle_service") or self._ai_subtitle_service is None:
+            self._ai_subtitle_service = AISubtitleService(subtitle_service=self.subtitle_service)
+        return self._ai_subtitle_service
+
+    @ai_subtitle_service.setter
+    def ai_subtitle_service(self, value: AISubtitleService):
+        self._ai_subtitle_service = value
 
     def search_media(self, query: str) -> List[MediaItem]:
         """
@@ -401,196 +423,210 @@ class Orchestrator:
         """
         Időszakosan vagy UI megnyitásakor futtatandó:
         - Mindig betölti a legfrissebb lemezállapotot a háttérfolyamat és a WebUI szinkronban tartásához.
-        - Ellenőrzi a folyamatban lévő letöltések állapotát.
-        - Ha a letöltés befejeződött: Hardlinkkel vagy másolással azonnal Plexbe rendezi és frissíti a könyvtárat!
-        - Figyeli az nCore Hit & Run (48h / 1.0 arány) teljesülését és leállítja a feladatot.
+        - Szálbiztos zárolással (RLock) védi a párhuzamos fájlmozgatást.
+        - Egyetlen kötegelt qBittorrent lekérdezéssel (batch) kéri le a torrenteket.
+        - Csak tényleges állapotváltozás (dirty flag) esetén ment lemezre.
         """
-        self._tasks = self._load_state()
-        updated_tasks = []
-        active_list = None
+        with self._process_lock:
+            self._tasks = self._load_state()
+            self._last_bg_process_ts = time.time()
+            updated_tasks = []
+            state_dirty = False
 
-        for task_id, task in list(self._tasks.items()):
-            torrent_hash = task.get("torrent_hash")
-            if not torrent_hash:
-                continue
+            all_active = self.torrent_service.list_active_downloads(include_all=True) or []
+            batch_status_map: Dict[str, Dict[str, Any]] = {}
+            for d in all_active:
+                if isinstance(d, dict) and d.get("hash") and "is_completed" in d:
+                    batch_status_map[d["hash"]] = d
+            pending_ai_tasks: List[str] = []
 
-            # Ha "OK" került mentésre, próbáljuk feloldani a valódi hash-t a qBittorrentből
-            if torrent_hash == "OK":
-                if active_list is None:
-                    active_list = self.torrent_service.list_active_downloads(category="plex-auto")
-                rel_title = task.get("release", {}).get("title", "").lower()
-                for act in active_list:
-                    act_name = act.get("name", "").lower()
-                    if act_name and (act_name in rel_title or rel_title in act_name):
-                        torrent_hash = act["hash"]
-                        task["torrent_hash"] = torrent_hash
-                        break
-                if torrent_hash == "OK":
+            for task_id, task in list(self._tasks.items()):
+                torrent_hash = task.get("torrent_hash")
+                if not torrent_hash:
                     continue
 
-            status = self.torrent_service.get_status(torrent_hash)
-            if not status:
-                continue
+                # Ha "OK" került mentésre, próbáljuk feloldani a valódi hash-t a qBittorrentből
+                if torrent_hash == "OK":
+                    search_pool = all_active
+                    if not search_pool:
+                        search_pool = self.torrent_service.list_active_downloads(category="plex-auto") or []
+                    rel_title = task.get("release", {}).get("title", "").lower()
+                    for act in search_pool:
+                        act_name = (act.get("name") or "").lower()
+                        if act_name and (act_name in rel_title or rel_title in act_name):
+                            torrent_hash = act["hash"]
+                            task["torrent_hash"] = torrent_hash
+                            state_dirty = True
+                            break
+                    if torrent_hash == "OK":
+                        continue
 
-            task["current_status"] = status
-            is_completed = status.get("is_completed", False)
+                status = batch_status_map.get(torrent_hash)
+                if status is None:
+                    status = self.torrent_service.get_status(torrent_hash)
+                if not status:
+                    continue
 
-            # 0. Beragadt feltöltési mód öngyógyító feloldása nem kész letöltéseknél
-            if not is_completed:
-                stuck_fixed = self.torrent_service.fix_stuck_upload_mode(torrent_hash)
-                if stuck_fixed:
-                    logger.info(f"Beragadt feltöltési mód feloldva: {', '.join(stuck_fixed)}")
+                task["current_status"] = status
+                is_completed = status.get("is_completed", False)
 
-            # 1. Ha befejeződött a letöltés és még nincs Plexben, rendezzük át!
-            if is_completed and not task.get("plex_organized", False):
-                logger.info(f"Letöltés befejeződött! Plexbe rendezés: {status['name']}")
-                
-                # Forrás elérési út feloldása robusztusan (content_path vagy save_path / name)
-                source_path = None
-                raw_content = status.get("content_path")
-                if raw_content and Path(raw_content).exists():
-                    source_path = Path(raw_content)
-                elif status.get("save_path"):
-                    cand = Path(status["save_path"]) / status.get("name", "")
-                    if cand.exists():
-                        source_path = cand
-                    elif Path(status["save_path"]).exists():
-                        source_path = Path(status["save_path"])
+                # 0. Beragadt feltöltési mód öngyógyító feloldása nem kész letöltéseknél
+                if not is_completed:
+                    stuck_fixed = self.torrent_service.fix_stuck_upload_mode(torrent_hash)
+                    if stuck_fixed:
+                        logger.info(f"Beragadt feltöltési mód feloldva: {', '.join(stuck_fixed)}")
 
-                if not source_path or not source_path.exists():
-                    temp_dir = self.settings.DOWNLOAD_TEMP_DIR
-                    t_name = status.get("name", "")
-                    if temp_dir and temp_dir.exists():
-                        cand2 = temp_dir / t_name
-                        if cand2.exists():
-                            source_path = cand2
-                        else:
-                            for sub in temp_dir.iterdir():
-                                if sub.name == t_name or (t_name and t_name in sub.name):
-                                    source_path = sub
-                                    break
+                # 1. Ha befejeződött a letöltés és még nincs rendszerezve, rendezzük át!
+                if is_completed and not task.get("plex_organized", False):
+                    logger.info(f"Letöltés befejeződött! Médiakönyvtárba rendezés: {status['name']}")
 
-                if source_path and source_path.exists():
-                    media_item = MediaItem(**task["media_item"])
-                    release = TorrentRelease(**task["release"])
+                    # Forrás elérési út feloldása robusztusan (content_path vagy save_path / name)
+                    source_path = None
+                    raw_content = status.get("content_path")
+                    if raw_content and Path(raw_content).exists():
+                        source_path = Path(raw_content)
+                    elif status.get("save_path"):
+                        cand = Path(status["save_path"]) / status.get("name", "")
+                        if cand.exists():
+                            source_path = cand
+                        elif Path(status["save_path"]).exists():
+                            source_path = Path(status["save_path"])
 
-                    sub_files = []
-                    if task.get("subtitle_path"):
-                        sub_p = Path(task["subtitle_path"])
-                        if sub_p.exists():
-                            if sub_p.is_dir():
-                                sub_files.extend(list(sub_p.glob("*.srt")))
+                    if not source_path or not source_path.exists():
+                        temp_dir = self.settings.DOWNLOAD_TEMP_DIR
+                        t_name = status.get("name", "")
+                        if temp_dir and temp_dir.exists():
+                            cand2 = temp_dir / t_name
+                            if cand2.exists():
+                                source_path = cand2
                             else:
-                                sub_files.append(sub_p)
+                                for sub in temp_dir.iterdir():
+                                    if sub.name == t_name or (t_name and t_name in sub.name):
+                                        source_path = sub
+                                        break
 
-                    # Ha nem magyar szinkronos és nem volt még felirat, a letöltés végeztével
-                    # automatikusan megpróbáljuk megkeresni a Plexbe rendezés előtt!
-                    if not release.has_hungarian_audio and not sub_files:
-                        logger.info(f"Letöltés kész, utólagos feliratkeresés a(z) '{release.title}' kiadáshoz...")
-                        sub_dest = source_path if source_path.is_dir() else source_path.parent
-                        sub_retry = self.subtitle_service.find_and_download_subtitle(
+                    if source_path and source_path.exists():
+                        media_item = MediaItem(**task["media_item"])
+                        release = TorrentRelease(**task["release"])
+
+                        sub_files = []
+                        if task.get("subtitle_path"):
+                            sub_p = Path(task["subtitle_path"])
+                            if sub_p.exists():
+                                if sub_p.is_dir():
+                                    sub_files.extend(list(sub_p.glob("*.srt")))
+                                else:
+                                    sub_files.append(sub_p)
+
+                        # Ha nem magyar szinkronos és nem volt még felirat, a letöltés végeztével
+                        # automatikusan megpróbáljuk megkeresni a rendezés előtt!
+                        if not release.has_hungarian_audio and not sub_files:
+                            logger.info(f"Letöltés kész, utólagos feliratkeresés a(z) '{release.title}' kiadáshoz...")
+                            sub_dest = source_path if source_path.is_dir() else source_path.parent
+                            sub_retry = self.subtitle_service.find_and_download_subtitle(
+                                media_item=media_item,
+                                release=release,
+                                destination_dir=sub_dest,
+                            )
+                            if sub_retry and sub_retry.exists():
+                                task["subtitle_path"] = str(sub_retry)
+                                last_sub = getattr(self.subtitle_service, "last_subtitle_item", None)
+                                if last_sub:
+                                    task["subtitle_info"] = last_sub.model_dump()
+                                state_dirty = True
+                                if sub_retry.is_dir():
+                                    sub_files.extend(list(sub_retry.glob("*.srt")))
+                                else:
+                                    sub_files.append(sub_retry)
+
+                        # Hardlink / Másolás a célmappába
+                        organized_files = self.organizer.organize_media(
+                            source_path=source_path,
                             media_item=media_item,
                             release=release,
-                            destination_dir=sub_dest,
+                            attached_subtitles=sub_files,
                         )
-                        if sub_retry and sub_retry.exists():
-                            task["subtitle_path"] = str(sub_retry)
-                            last_sub = getattr(self.subtitle_service, "last_subtitle_item", None)
-                            if last_sub:
-                                task["subtitle_info"] = last_sub.model_dump()
-                            if sub_retry.is_dir():
-                                sub_files.extend(list(sub_retry.glob("*.srt")))
-                            else:
-                                sub_files.append(sub_retry)
 
-                    # Hardlink / Másolás a Plex mappába
-                    organized_files = self.organizer.organize_media(
-                        source_path=source_path,
-                        media_item=media_item,
-                        release=release,
-                        attached_subtitles=sub_files,
-                    )
+                        if organized_files:
+                            target_dir = organized_files[0].parent
+                            is_hl = getattr(self.organizer, "last_placement_hardlink", True)
+                            has_embedded = getattr(self.organizer, "last_has_embedded_hungarian_sub", False)
+                            task["plex_organized"] = True
+                            task["status"] = "in_plex_and_seeding"
+                            task["is_hardlink"] = is_hl
+                            if has_embedded:
+                                task["has_embedded_hungarian_sub"] = True
+                            task["destination_folder"] = str(target_dir)
+                            task["destination_files"] = [f.name for f in organized_files]
+                            task["organized_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                            state_dirty = True
 
-                    if organized_files:
-                        target_dir = organized_files[0].parent
-                        is_hl = getattr(self.organizer, "last_placement_hardlink", True)
-                        has_embedded = getattr(self.organizer, "last_has_embedded_hungarian_sub", False)
-                        task["plex_organized"] = True
-                        task["status"] = "in_plex_and_seeding"
-                        task["is_hardlink"] = is_hl
-                        if has_embedded:
-                            task["has_embedded_hungarian_sub"] = True
-                        task["destination_folder"] = str(target_dir)
-                        task["destination_files"] = [f.name for f in organized_files]
-                        task["organized_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                        # Plex könyvtár azonnali frissítése
-                        self.plex_service.refresh_library(
-                            media_type="movie" if media_item.media_type == MediaType.MOVIE else "show"
-                        )
-                        logger.info(
-                            f"Plex könyvtár sikeresen frissítve! ({len(organized_files)} fájl elhelyezve a(z) '{target_dir}' mappában, hardlink={is_hl})"
-                        )
-                        # Ha nem magyar hangú és nincs felirata sem, automatikusan figyeljük a Felirat-Radaron
-                        if (
-                            not release.has_hungarian_audio
-                            and not task.get("subtitle_path")
-                            and not task.get("has_embedded_hungarian_sub", False)
-                        ):
-                            logger.info(f"Nincs magyar szinkron/felirat, hozzáadva a Felirat-Radarhoz: '{media_item.title_hu}'")
-                            self.subtitle_radar.add(
-                                item=media_item,
+                            # Médiaszerver(ek) (Plex / Jellyfin) azonnali könyvtárfrissítése
+                            self.media_server.refresh_library(
+                                media_type="movie" if media_item.media_type == MediaType.MOVIE else "show"
+                            )
+                            logger.info(
+                                f"Médiakönyvtár sikeresen frissítve ({self.media_server.display_label()})! "
+                                f"({len(organized_files)} fájl elhelyezve a(z) '{target_dir}' mappában, hardlink={is_hl})"
+                            )
+
+                            # Ha nem magyar hangú és nincs felirata sem, automatikusan figyeljük a Felirat-Radaron
+                            # + indítjuk a lokális AI feliratfordítót ha készen áll
+                            queued_ai_id = self._post_organize_subtitles_and_radars(
+                                task_id=task_id,
+                                task=task,
+                                media_item=media_item,
                                 release=release,
-                                destination_folder=str(target_dir),
-                                destination_files=[f.name for f in organized_files],
-                                task_id=task_id,
+                                target_dir=target_dir,
+                                organized_files=organized_files,
                             )
-                            task["subtitle_monitored_by_radar"] = True
-
-                        # Ha nem magyar hangú, automatikusan figyeljük a Szinkron-Radaron későbbi HD szinkronra
-                        if not release.has_hungarian_audio:
-                            self.audio_radar.add(
-                                item=media_item,
-                                current_release=release,
-                                destination_folder=str(target_dir),
-                                task_id=task_id,
-                            )
-                            task["audio_monitored_by_radar"] = True
+                            if queued_ai_id:
+                                pending_ai_tasks.append(queued_ai_id)
+                            state_dirty = True
                         else:
-                            self.audio_radar.mark_upgraded(media_item.tmdb_id, release.title)
+                            logger.warning(f"Nem sikerült médiafájlokat elhelyezni a forrásból: {source_path}")
                     else:
-                        logger.warning(f"Nem sikerült médiafájlokat elhelyezni a forrásból: {source_path}")
-                else:
-                    logger.warning(f"A letöltött fájl útvonala nem létezik a lemezen: {raw_content}")
+                        logger.warning(f"A letöltött fájl útvonala nem létezik a lemezen: {raw_content}")
 
-            # 2. nCore HnR seedelés ellenőrzése és automata temp törlés
-            if is_completed:
-                # Csak akkor töröljük a letöltési temp adatokat, ha a film már 100%-ban átkerült
-                # a Plexbe, a célfájl ténylegesen ott van a lemezen és nem üres!
-                can_delete_temp = False
-                delete_setting = getattr(self.settings, "DELETE_TORRENT_DATA_AFTER_SEED", True)
-                if task.get("plex_organized", False) and delete_setting:
-                    dest_folder = task.get("destination_folder")
-                    dest_files = task.get("destination_files", [])
-                    if dest_folder and Path(dest_folder).exists():
-                        for df in dest_files:
-                            target_file = Path(dest_folder) / df
-                            if target_file.exists() and target_file.stat().st_size > 1024 * 1024:
-                                can_delete_temp = True
-                                break
+                # 2. nCore HnR seedelés ellenőrzése és automata temp törlés
+                if is_completed:
+                    can_delete_temp = False
+                    delete_setting = getattr(self.settings, "DELETE_TORRENT_DATA_AFTER_SEED", True)
+                    if task.get("plex_organized", False) and delete_setting:
+                        dest_folder = task.get("destination_folder")
+                        dest_files = task.get("destination_files", [])
+                        if dest_folder and Path(dest_folder).exists():
+                            for df in dest_files:
+                                target_file = Path(dest_folder) / df
+                                if target_file.exists() and target_file.stat().st_size > 1024 * 1024:
+                                    can_delete_temp = True
+                                    break
 
-                hnr_result = self.torrent_service.check_hnr_compliance(
-                    torrent_hash, delete_data_files=can_delete_temp
-                )
-                if hnr_result.get("compliant", False):
-                    task["status"] = "completed_and_removed"
-                    task["temp_deleted"] = can_delete_temp
-                    logger.info(
-                        f"HnR teljesítve, feladat lezárva: {status['name']} (letöltési temp törölve: {can_delete_temp})"
+                    hnr_result = self.torrent_service.check_hnr_compliance(
+                        torrent_hash, delete_data_files=can_delete_temp
                     )
+                    if hnr_result.get("compliant", False):
+                        if task.get("status") != "completed_and_removed" or task.get("temp_deleted") != can_delete_temp:
+                            task["status"] = "completed_and_removed"
+                            task["temp_deleted"] = can_delete_temp
+                            state_dirty = True
+                        logger.info(
+                            f"HnR teljesítve, feladat lezárva: {status['name']} (letöltési temp törölve: {can_delete_temp})"
+                        )
 
-            updated_tasks.append(task)
+                updated_tasks.append(task)
 
-        self._save_state()
+            if state_dirty:
+                self._save_state()
+
+        # Az AI feliratfordítás mindig a _process_lock feloldása után, nem-blokkoló háttérszálon indul!
+        for ai_tid in pending_ai_tasks:
+            self.generate_ai_subtitle_for_task(
+                ai_tid,
+                allow_whisper=bool(getattr(self.settings, "AI_SUBTITLER_ALLOW_WHISPER_STT", False)),
+                async_background=True,
+            )
+
         return updated_tasks
 
     def get_transfer_progress(self) -> Optional[Dict[str, Any]]:
@@ -715,8 +751,8 @@ class Orchestrator:
                         shutil.copy2(sub_file, dest_sub)
                     placed_sub_name = dest_sub.name
 
-            # Plex könyvtár azonnali frissítése az új felirattal
-            self.plex_service.refresh_library(
+            # Médiaszerver(ek) könyvtárának azonnali frissítése az új felirattal
+            self.media_server.refresh_library(
                 media_type="movie" if media_item.media_type == MediaType.MOVIE else "show"
             )
 
@@ -736,12 +772,14 @@ class Orchestrator:
         task_id: str,
         file_name: str,
         file_bytes: bytes,
+        translate_with_ai: bool = False,
+        progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
     ) -> Dict[str, Any]:
         """
         Kézi felirat (.srt vagy .zip) feltöltése és hozzárendelése egy filmhez vagy sorozathoz.
         Automatikusan UTF-8 kódolásra konvertálja (megelőzve az ékezetes karakterhibákat),
-        a Plex szabványnak megfelelően elhelyezi a célmappában (videó pontos stemje + tiszta cím),
-        és azonnal frissíti a Plex könyvtárat!
+        igény esetén AI-val magyarra fordítja, a Plex/Jellyfin szabványnak megfelelően
+        elhelyezi a célmappában, és azonnal frissíti a médiaszervereket!
         """
         self._tasks = self._load_state()
         task = self._tasks.get(task_id)
@@ -781,6 +819,22 @@ class Orchestrator:
 
         media_item = MediaItem(**task["media_item"])
         release = TorrentRelease(**task["release"])
+
+        if translate_with_ai:
+            if not self.ai_subtitle_service.is_ready_for_translation():
+                return {
+                    "success": False,
+                    "message": "Az AI Fordító nincs konfigurálva (hiányzik a Gemini vagy OpenAI API kulcs a Beállítások fülön).",
+                }
+            translated_srts: List[tuple[str, str]] = []
+            for orig_name, srt_content in extracted_srts:
+                hu_text = self.ai_subtitle_service.translate_srt_text(
+                    srt_content,
+                    media_item=media_item,
+                    progress_callback=progress_callback,
+                )
+                translated_srts.append((orig_name, hu_text))
+            extracted_srts = translated_srts
 
         dest_folder = None
         if task.get("destination_folder") and Path(task["destination_folder"]).exists():
@@ -834,38 +888,385 @@ class Orchestrator:
                 saved_files.append(dest_sub)
 
         primary_saved = saved_files[0] if saved_files else None
+        src_label = "Saját feltöltés + Gemini AI Fordítás" if translate_with_ai else "Saját feltöltés (.srt)"
         task["subtitle_path"] = str(primary_saved) if primary_saved else None
         task["has_subtitle"] = True
         task["subtitle_info"] = {
-            "source": "Saját feltöltés (.srt)",
+            "source": src_label,
             "file_name": file_name,
             "saved_file": primary_saved.name if primary_saved else file_name,
             "language": "hu",
             "release_name": release.title,
             "is_manual": True,
+            "is_ai_generated": bool(translate_with_ai),
             "uploaded_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "count": len(saved_files),
         }
 
-        # Ha a cél Plex mappa, azonnali Plex frissítés
+        # Ha a cél médiaszerver mappa, azonnali frissítés
         if is_plex_placed:
-            self.plex_service.refresh_library(
+            self.media_server.refresh_library(
                 media_type="movie" if media_item.media_type == MediaType.MOVIE else "show"
             )
 
         self._save_state()
         if primary_saved:
-            self.subtitle_radar.mark_resolved(media_item.tmdb_id, str(primary_saved), "Saját feltöltés (.srt)")
+            self.subtitle_radar.mark_resolved(media_item.tmdb_id, str(primary_saved), src_label)
         logger.info(
-            f"Kézi felirat sikeresen csatolva: '{file_name}' -> {primary_saved} ({len(saved_files)} db)"
+            f"Kézi felirat sikeresen csatolva ({src_label}): '{file_name}' -> {primary_saved} ({len(saved_files)} db)"
         )
         return {
             "success": True,
-            "message": f"✅ Saját magyar felirat sikeresen csatolva és UTF-8-ra formázva: {primary_saved.name if primary_saved else file_name}!",
+            "message": f"✅ Magyar felirat sikeresen csatolva ({src_label}): {primary_saved.name if primary_saved else file_name}!",
             "subtitle_path": str(primary_saved) if primary_saved else None,
             "subtitle_name": primary_saved.name if primary_saved else file_name,
             "subtitle_info": task["subtitle_info"],
         }
+
+    def _resolve_task_media_target_path(self, task: Dict[str, Any]) -> Optional[Path]:
+        """Feloldja egy letöltési feladat médiafájljának vagy célmappájának elérési útját."""
+        dest = task.get("destination_folder")
+        if dest and Path(dest).exists():
+            return Path(dest)
+        for key in ("content_path", "source_path"):
+            cand = task.get(key)
+            if cand and Path(cand).exists():
+                return Path(cand)
+        t_hash = task.get("torrent_hash")
+        if t_hash:
+            try:
+                status = self.torrent_service.get_status(t_hash)
+                if status and status.get("content_path") and Path(status["content_path"]).exists():
+                    return Path(status["content_path"])
+            except Exception:
+                pass
+        rel_title = task.get("release", {}).get("title")
+        if rel_title:
+            cand_tmp = self.settings.DOWNLOAD_TEMP_DIR / rel_title
+            if cand_tmp.exists():
+                return cand_tmp
+        return None
+
+    def _post_organize_subtitles_and_radars(
+        self,
+        task_id: str,
+        task: Dict[str, Any],
+        media_item: MediaItem,
+        release: TorrentRelease,
+        target_dir: Path,
+        organized_files: List[Path],
+    ) -> Optional[str]:
+        """
+        Közös utófeldolgozás médiarendezés után:
+        - Ellenőrzi, hogy valódi '.hu.srt' vagy idegen '.en.srt' került-e elhelyezésre.
+        - Felirat hiányában felveszi a Felirat-Radarba és jelzi / ütemezi a Gemini-AI_plexfordító futását.
+        - Felírja a Szinkron-Radarba, ha eredeti nyelvű a kiadás.
+        """
+        has_placed_hu_srt = any(f.name.lower().endswith(".hu.srt") for f in organized_files)
+        has_foreign_sub = bool(getattr(self.organizer, "last_has_foreign_sub", False))
+
+        if has_placed_hu_srt and not task.get("subtitle_path"):
+            hu_f = next(f for f in organized_files if f.name.lower().endswith(".hu.srt"))
+            task["subtitle_path"] = str(hu_f)
+            task["has_subtitle"] = True
+            task["subtitle_info"] = {
+                "source": "Torrentben mellékelt magyar .srt",
+                "file_name": hu_f.name,
+                "language": "hu",
+                "release_name": release.title,
+            }
+
+        if has_foreign_sub:
+            task["foreign_subtitle_detected"] = True
+
+        queued_ai_task: Optional[str] = None
+        if (
+            not release.has_hungarian_audio
+            and not task.get("subtitle_path")
+            and not has_placed_hu_srt
+            and not task.get("has_embedded_hungarian_sub", False)
+        ):
+            logger.info(f"Nincs magyar szinkron/felirat, hozzáadva a Felirat-Radarhoz: '{media_item.title_hu}'")
+            self.subtitle_radar.add(
+                item=media_item,
+                release=release,
+                destination_folder=str(target_dir),
+                destination_files=[f.name for f in organized_files],
+                task_id=task_id,
+            )
+            task["subtitle_monitored_by_radar"] = True
+
+            if getattr(self.settings, "AI_SUBTITLER_ENABLED", True) and getattr(
+                self.settings, "AI_SUBTITLER_AUTO_FALLBACK", True
+            ):
+                if self.ai_subtitle_service.is_ready_for_translation():
+                    if not task.get("ai_subtitle_attempted", False):
+                        task["ai_subtitle_attempted"] = True
+                        task["ai_subtitle_status"] = "queued"
+                        task["ai_subtitle_note"] = (
+                            "Nem magyar kiadás / idegen felirat észlelve — automatikus fordítás indult "
+                            "a lokális Gemini-AI_plexfordító modullal."
+                        )
+                        queued_ai_task = task_id
+                else:
+                    task["ai_subtitle_status"] = "needs_api_key"
+                    task["ai_subtitle_note"] = (
+                        "Idegen nyelvű kiadás/felirat észlelve! Az automatikus magyarra fordításhoz add meg "
+                        "a Gemini vagy OpenAI API kulcsot a Rendszer & Beállítások fülön (vagy indítsd el az Ollamát)."
+                    )
+
+        if not release.has_hungarian_audio:
+            self.audio_radar.add(
+                item=media_item,
+                current_release=release,
+                destination_folder=str(target_dir),
+                task_id=task_id,
+            )
+            task["audio_monitored_by_radar"] = True
+        else:
+            self.audio_radar.mark_upgraded(media_item.tmdb_id, release.title)
+
+        return queued_ai_task
+
+    def _apply_ai_subtitle_result_to_task(self, task_id: str, res: Dict[str, Any]) -> None:
+        """Frissíti a feladatot, a Felirat-Radart és a médiaszervereket az AI felirat eredményével."""
+        if not res.get("success") or not res.get("subtitle_path"):
+            with self._process_lock:
+                self._tasks = self._load_state()
+                task = self._tasks.get(task_id) or next(
+                    (t for t in self._tasks.values() if t.get("torrent_hash") == task_id or t.get("task_id") == task_id),
+                    None,
+                )
+                if task:
+                    task["ai_subtitle_attempted"] = True
+                    task["ai_subtitle_status"] = "failed"
+                    task["ai_subtitle_note"] = res.get("message") or "Nem sikerült magyar feliratot készíteni."
+                    self._save_state()
+            return
+
+        sub_path = Path(res["subtitle_path"])
+        m_type = "movie"
+        tmdb_to_resolve = None
+        src_name = res.get("source", "Gemini AI Fordító")
+
+        with self._process_lock:
+            self._tasks = self._load_state()
+            task = self._tasks.get(task_id)
+            if not task:
+                task = next(
+                    (t for t in self._tasks.values() if t.get("torrent_hash") == task_id or t.get("task_id") == task_id),
+                    None,
+                )
+            if task:
+                m_item_dict = task.get("media_item") or {}
+                if m_item_dict.get("media_type") == MediaType.TV.value:
+                    m_type = "show"
+                tmdb_to_resolve = m_item_dict.get("tmdb_id")
+                rel_title = (task.get("release") or {}).get("title", "")
+                task["subtitle_path"] = str(sub_path)
+                task["has_subtitle"] = True
+                task["ai_subtitle_attempted"] = True
+                task["ai_subtitle_status"] = "completed"
+                task["ai_subtitle_completed_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                task["ai_subtitle_note"] = res.get("message", "")
+                task["subtitle_info"] = {
+                    "source": src_name,
+                    "file_name": sub_path.name,
+                    "language": "hu",
+                    "release_name": rel_title,
+                    "is_ai_generated": True,
+                    "count": res.get("count", 1),
+                }
+                dest_files = task.get("destination_files")
+                if isinstance(dest_files, list) and sub_path.name not in dest_files:
+                    dest_files.append(sub_path.name)
+                self._save_state()
+
+        if tmdb_to_resolve:
+            self.subtitle_radar.mark_resolved(tmdb_to_resolve, subtitle_path=str(sub_path), source=src_name)
+        self.media_server.refresh_library(media_type=m_type)
+
+    def generate_ai_subtitle_for_task(
+        self,
+        task_id: str,
+        allow_whisper: bool = False,
+        async_background: bool = False,
+        progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Magyar feliratot generál a Gemini-AI_plexfordító hídján keresztül egy feladathoz
+        (beágyazott felirat / online angol .srt / Whisper STT -> AI fordítás).
+        """
+        with self._process_lock:
+            self._tasks = self._load_state()
+            actual_id = task_id
+            task = self._tasks.get(task_id)
+            if not task:
+                for tid, t_val in self._tasks.items():
+                    if t_val.get("torrent_hash") == task_id or t_val.get("task_id") == task_id:
+                        task = t_val
+                        actual_id = tid
+                        break
+            if not task:
+                return {"success": False, "message": "A letöltési feladat nem található a rendszerben."}
+
+            media_item = MediaItem(**task["media_item"])
+            release = TorrentRelease(**task["release"])
+            target_path = self._resolve_task_media_target_path(task)
+
+        if not target_path or not target_path.exists():
+            return {
+                "success": False,
+                "message": "A videófájl vagy célmappa még nem található a lemezen (várj a letöltés befejezésére).",
+            }
+
+        if async_background:
+            started = self.ai_subtitle_service.start_background_job(
+                job_key=actual_id,
+                target_path=target_path,
+                media_item=media_item,
+                release=release,
+                allow_whisper=allow_whisper,
+                on_complete=lambda r: self._apply_ai_subtitle_result_to_task(actual_id, r),
+            )
+            return {
+                "success": True,
+                "queued": started,
+                "message": "AI feliratfordítás elindítva a háttérben!" if started else "Az AI feliratfordítás már fut ennél a feladatnál.",
+            }
+
+        res = self.ai_subtitle_service.generate_for_video_or_folder(
+            target_path=target_path,
+            media_item=media_item,
+            release=release,
+            allow_whisper=allow_whisper,
+            progress_callback=progress_callback,
+        )
+        if res.get("success"):
+            self._apply_ai_subtitle_result_to_task(actual_id, res)
+        return res
+
+    def generate_ai_subtitle_for_radar_item(
+        self,
+        radar_id: str,
+        allow_whisper: bool = False,
+        progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ) -> Dict[str, Any]:
+        """Felirat-Radar elemhez azonnali AI magyar felirat generálás és Plex/Jellyfin frissítés."""
+        items = self.subtitle_radar.get_all()
+        entry = next(
+            (x for x in items if x.get("radar_id") == radar_id or str(x.get("tmdb_id")) == str(radar_id)),
+            None,
+        )
+        if not entry:
+            return {"success": False, "message": "A kiválasztott elem nem található a Felirat-Radaron."}
+
+        task_id = entry.get("task_id")
+        if task_id:
+            res = self.generate_ai_subtitle_for_task(
+                task_id,
+                allow_whisper=allow_whisper,
+                async_background=False,
+                progress_callback=progress_callback,
+            )
+            if res.get("success") or res.get("message") != "A letöltési feladat nem található a rendszerben.":
+                return res
+
+        media_item = MediaItem(**entry["media_item"]) if entry.get("media_item") else MediaItem(
+            tmdb_id=int(entry.get("tmdb_id") or 0),
+            media_type=MediaType.TV if entry.get("media_type") == "tv" else MediaType.MOVIE,
+            title_hu=entry.get("title_hu", "Film"),
+            title_en=entry.get("title_en", ""),
+            year=entry.get("year"),
+            imdb_id=entry.get("imdb_id"),
+        )
+        rel_dict = entry.get("release")
+        release = TorrentRelease(**rel_dict) if rel_dict else TorrentRelease(
+            torrent_id="radar_ai",
+            title=entry.get("release_title") or media_item.title_en or media_item.title_hu,
+            category="film",
+            size_bytes=1,
+            has_hungarian_audio=False,
+        )
+
+        dest_str = entry.get("destination_folder")
+        target_dir = Path(dest_str) if dest_str and Path(dest_str).exists() else None
+        if not target_dir:
+            return {"success": False, "message": "A film célmappája nem található a lemezen az AI feliratozáshoz."}
+
+        res = self.ai_subtitle_service.generate_for_video_or_folder(
+            target_path=target_dir,
+            media_item=media_item,
+            release=release,
+            allow_whisper=allow_whisper,
+            progress_callback=progress_callback,
+        )
+        if res.get("success") and res.get("subtitle_path"):
+            self.subtitle_radar.mark_resolved(
+                entry.get("radar_id") or media_item.tmdb_id,
+                subtitle_path=res["subtitle_path"],
+                source=res.get("source", "Gemini AI Fordító"),
+            )
+            self.media_server.refresh_library(
+                media_type="movie" if media_item.media_type == MediaType.MOVIE else "show"
+            )
+        return res
+
+    def get_task_by_hash_or_title(
+        self, torrent_hash: Optional[str] = None, title: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Biztonságosan megkeres egy letöltési feladatot hash vagy release cím alapján
+        a memóriában lévő self._tasks szótárból.
+        """
+        tasks = getattr(self, "_tasks", None) or {}
+        if torrent_hash and torrent_hash in tasks:
+            return tasks[torrent_hash]
+        for t in tasks.values():
+            if not isinstance(t, dict):
+                continue
+            if torrent_hash and (
+                t.get("torrent_hash") == torrent_hash or t.get("task_id") == torrent_hash
+            ):
+                return t
+            if title and t.get("release", {}).get("title") == title:
+                return t
+        return None
+
+    def get_live_downloads_snapshot(
+        self, include_all: bool = True, cache_ttl: float = 2.0
+    ) -> List[Dict[str, Any]]:
+        """
+        Könnyűsúlyú élő letöltési állapot lekérdezés a WebUI 3 mp-es fragmentjei számára.
+        Nem futtatja újra a teljes lemezre író check_and_process_tasks ciklust minden ticknél,
+        és 2 másodperces rövid gyorsítótárral védi a qBittorrentet a dupla lekérdezéstől.
+        """
+        now = time.time()
+        ts, cached_items = self._live_dl_cache
+        if (now - ts) < cache_ttl and cached_items is not None:
+            return cached_items
+        fresh = self.torrent_service.list_active_downloads(include_all=include_all) or []
+        self._live_dl_cache = (now, fresh)
+        return fresh
+
+    def maybe_process_tasks_throttled(self, min_interval_sec: float = 15.0) -> bool:
+        """
+        Ha a felhasználó a WebUI-t önállóan (BackgroundWorker nélkül) futtatja,
+        legfeljebb 'min_interval_sec' másodpercenként egyszer lefuttatja a háttérfeldolgozást
+        nem-blokkoló zárellenőrzéssel, hogy a UI soha ne akadjon meg.
+        """
+        if (time.time() - self._last_bg_process_ts) < min_interval_sec:
+            return False
+        acquired = self._process_lock.acquire(blocking=False)
+        if not acquired:
+            return False
+        try:
+            if (time.time() - self._last_bg_process_ts) < min_interval_sec:
+                return False
+            self.check_and_process_tasks()
+            return True
+        finally:
+            self._process_lock.release()
 
     def get_active_downloads(self, include_all: bool = True) -> List[Dict[str, Any]]:
         """
@@ -882,11 +1283,19 @@ class Orchestrator:
         progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
     ) -> Dict[str, Any]:
         """
-        Kényszerített média mozgatás a Plex mappába:
-        Azonnal megkeresi a letöltött fájlokat a lemezen, és áthelyezi/átmásolja őket a Plex mappába
+        Kényszerített média mozgatás a célmappába:
+        Azonnal megkeresi a letöltött fájlokat a lemezen, és áthelyezi/átmásolja őket a Plex/Jellyfin mappába
         (akkor is, ha a torrent állapota beragadt, vagy korábban nem sikerült a rendezés).
         Valós idejű haladáskövetést (progress_callback) biztosít a felület számára.
         """
+        with self._process_lock:
+            return self._force_organize_task_locked(task_id_or_hash, progress_callback=progress_callback)
+
+    def _force_organize_task_locked(
+        self,
+        task_id_or_hash: str,
+        progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ) -> Dict[str, Any]:
         self._tasks = self._load_state()
         task = self._tasks.get(task_id_or_hash)
 
@@ -1060,44 +1469,34 @@ class Orchestrator:
         if has_embedded_sub:
             task["has_embedded_hungarian_sub"] = True
 
-        # Ha nincs magyar hang és felirat sem, hozzáadjuk a Felirat-Radarhoz
-        if (
-            not release.has_hungarian_audio
-            and not task.get("subtitle_path")
-            and not has_embedded_sub
-        ):
-            self.subtitle_radar.add(
-                item=media_item,
-                release=release,
-                destination_folder=str(target_dir),
-                destination_files=[f.name for f in organized_files],
-                task_id=task.get("task_id", task_id_or_hash),
-            )
-            task["subtitle_monitored_by_radar"] = True
-
-        # Ha nem magyar hangú, automatikusan figyeljük a Szinkron-Radaron későbbi HD szinkronra
-        if not release.has_hungarian_audio:
-            self.audio_radar.add(
-                item=media_item,
-                current_release=release,
-                destination_folder=str(target_dir),
-                task_id=task.get("task_id", task_id_or_hash),
-            )
-            task["audio_monitored_by_radar"] = True
-        else:
-            self.audio_radar.mark_upgraded(media_item.tmdb_id, release.title)
+        actual_tid = task.get("task_id", task_id_or_hash)
+        queued_ai_id = self._post_organize_subtitles_and_radars(
+            task_id=actual_tid,
+            task=task,
+            media_item=media_item,
+            release=release,
+            target_dir=target_dir,
+            organized_files=organized_files,
+        )
 
         self._save_state()
 
-        # Plex frissítés
-        self.plex_service.refresh_library(
+        if queued_ai_id:
+            self.generate_ai_subtitle_for_task(
+                queued_ai_id,
+                allow_whisper=bool(getattr(self.settings, "AI_SUBTITLER_ALLOW_WHISPER_STT", False)),
+                async_background=True,
+            )
+
+        # Médiaszerver(ek) (Plex / Jellyfin) frissítése
+        self.media_server.refresh_library(
             media_type="movie" if media_item.media_type == MediaType.MOVIE else "show"
         )
 
         method_str = "Hardlink (azonnali)" if is_hl else "Valódi másolás (másik meghajtó)"
         return {
             "success": True,
-            "message": f"✅ Sikeresen elhelyezve a Plex könyvtárban ({len(organized_files)} fájl)! Módszer: {method_str}",
+            "message": f"✅ Sikeresen elhelyezve a médiakönyvtárban ({len(organized_files)} fájl)! Módszer: {method_str}",
             "destination_folder": str(target_dir),
             "destination_files": [f.name for f in organized_files],
             "is_hardlink": is_hl,
@@ -1221,11 +1620,11 @@ class Orchestrator:
 
     def get_watched_plex_media(self) -> List[Dict[str, Any]]:
         """
-        Lekéri a megnézett Plex filmeket/sorozatokat, és összeveti a helyi feladatokkal,
-        hogy jelölje, ha a Hit & Run (48 óra seed vagy 1.0 arány) is teljesült már,
-        így 100%-os biztonsággal törölhető a tárhely felszabadításához.
+        Lekéri a megnézett filmeket/sorozatokat az aktív médiaszerverekről (Plex / Jellyfin),
+        és összeveti a helyi feladatokkal, hogy jelölje, ha a Hit & Run (48 óra seed vagy 1.0 arány)
+        is teljesült már, így 100%-os biztonsággal törölhető a tárhely felszabadításához.
         """
-        watched = self.plex_service.get_watched_items()
+        watched = self.media_server.get_watched_items()
         active_downloads = {
             d["hash"]: d for d in self.torrent_service.list_active_downloads(include_all=True)
         }
@@ -1264,9 +1663,9 @@ class Orchestrator:
     ) -> Dict[str, Any]:
         """
         Törli a megnézett médiafájlokat a merevlemezről, opcionálisan törli a hozzá
-        tartozó torrentet a qBittorrentből, és azonnal frissíti a Plex könyvtárat.
+        tartozó torrentet a qBittorrentből, és azonnal frissíti az aktív médiaszervereket.
         """
-        ok, freed_bytes = self.plex_service.delete_item_files(file_paths)
+        ok, freed_bytes = self.media_server.delete_item_files(file_paths)
         freed_gb = freed_bytes / (1024 ** 3)
 
         if delete_torrent:
@@ -1415,15 +1814,21 @@ class Orchestrator:
         failed_titles: List[str] = []
 
         for part in parts:
-            if skip_existing_in_plex and self.plex_service.is_configured:
+            if skip_existing_in_plex and self.media_server.is_configured:
                 try:
-                    if self.plex_service.has_media(part.title_hu, part.year, alt_title=part.title_en):
-                        logger.info(f"Gyűjtemény: {part.title_hu} már létezik a Plex könyvtárban, letöltés átugorva.")
+                    if self.media_server.has_media(
+                        part.title_hu,
+                        part.year,
+                        alt_title=part.title_en,
+                        imdb_id=part.imdb_id,
+                        tmdb_id=part.tmdb_id,
+                    ):
+                        logger.info(f"Gyűjtemény: {part.title_hu} már létezik a médiakönyvtárban, letöltés átugorva.")
                         skipped_count += 1
                         skipped_titles.append(part.title_hu)
                         continue
                 except Exception as e:
-                    logger.debug(f"Plex ellenőrzési hiba a gyűjteménynél ({part.title_hu}): {e}")
+                    logger.debug(f"Médiaszerver ellenőrzési hiba a gyűjteménynél ({part.title_hu}): {e}")
 
             res = self.start_download_flow(part, prefer_hungarian=True)
             if res.get("success"):

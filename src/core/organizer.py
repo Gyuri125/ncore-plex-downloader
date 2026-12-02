@@ -32,6 +32,20 @@ class MediaOrganizer:
         self.current_transfer: Optional[Dict[str, Any]] = None
         self.last_placement_info: Optional[Dict[str, Any]] = None
         self.last_has_embedded_hungarian_sub: bool = False
+        self.last_has_foreign_sub: bool = False
+
+    @staticmethod
+    def _is_foreign_subtitle_file(sub_file: Path) -> bool:
+        """Eldönti, hogy egy feliratfájl idegen (nem magyar) nyelvű-e."""
+        try:
+            from src.services.subtitle_service import SubtitleService
+
+            with open(sub_file, "rb") as f:
+                raw = f.read(16384)
+            txt = SubtitleService._decode_hungarian_text(raw)
+            return SubtitleService.is_definitely_foreign_srt(txt, sub_file.name)
+        except Exception:
+            return False
 
     @staticmethod
     def check_mkv_embedded_hungarian_sub(file_path: Path) -> bool:
@@ -103,6 +117,7 @@ class MediaOrganizer:
         """
         self.last_placement_hardlink = True
         self.last_has_embedded_hungarian_sub = False
+        self.last_has_foreign_sub = False
         if not source_path.exists():
             logger.error(f"A forrás mappa vagy fájl nem létezik: {source_path}")
             return []
@@ -125,6 +140,7 @@ class MediaOrganizer:
                 "destination_files": [f.name for f in placed],
                 "is_hardlink": self.last_placement_hardlink,
                 "has_embedded_hungarian_sub": has_embedded,
+                "has_foreign_sub": self.last_has_foreign_sub,
                 "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                 "count": len(placed),
             }
@@ -196,21 +212,32 @@ class MediaOrganizer:
                     if short_sub != dest_sub and not short_sub.exists():
                         self._place_file(sub_file, short_sub, callback=callback)
 
-        # Letöltésben lévő beágyazott feliratok keresése
+        # Letöltésben lévő feliratok keresése: magyar (.hu.srt) vs idegen nyelvű (.en.srt) szétválasztva!
         source_subs = self._find_subtitle_files(source_path)
         if has_multi_parts and len(source_subs) == len(video_files):
             for idx, sub_file in enumerate(sorted(source_subs), start=1):
-                pt_sub = target_dir / f"{clean_title}{year_str} [{quality_tag}] - pt{idx}.hu.srt"
+                is_foreign = self._is_foreign_subtitle_file(sub_file)
+                ext_tag = ".en.srt" if is_foreign else ".hu.srt"
+                if is_foreign:
+                    self.last_has_foreign_sub = True
+                pt_sub = target_dir / f"{clean_title}{year_str} [{quality_tag}] - pt{idx}{ext_tag}"
                 if not pt_sub.exists() and self._place_file(sub_file, pt_sub, callback=callback):
                     placed_files.append(pt_sub)
         else:
             for sub_file in source_subs:
-                dest_sub = target_dir / f"{video_stem}.hu.srt"
-                if not dest_sub.exists() and self._place_file(sub_file, dest_sub, callback=callback):
-                    placed_files.append(dest_sub)
-                short_sub = target_dir / f"{clean_title}{year_str}.hu.srt"
-                if short_sub != dest_sub and not short_sub.exists():
-                    self._place_file(sub_file, short_sub, callback=callback)
+                is_foreign = self._is_foreign_subtitle_file(sub_file)
+                if is_foreign:
+                    self.last_has_foreign_sub = True
+                    dest_en_sub = target_dir / f"{video_stem}.en.srt"
+                    if not dest_en_sub.exists() and self._place_file(sub_file, dest_en_sub, callback=callback):
+                        placed_files.append(dest_en_sub)
+                else:
+                    dest_sub = target_dir / f"{video_stem}.hu.srt"
+                    if not dest_sub.exists() and self._place_file(sub_file, dest_sub, callback=callback):
+                        placed_files.append(dest_sub)
+                    short_sub = target_dir / f"{clean_title}{year_str}.hu.srt"
+                    if short_sub != dest_sub and not short_sub.exists():
+                        self._place_file(sub_file, short_sub, callback=callback)
 
         logger.info(f"Film sikeresen elhelyezve a Plex mappában: {target_dir}")
         return placed_files
@@ -256,10 +283,14 @@ class MediaOrganizer:
             if self._place_file(video, dest_video_path, callback=callback):
                 placed_files.append(dest_video_path)
 
-        # Sorozat feliratok kezelése (csatolt feliratok és a forrásban lévő feliratfájlok)
+        # Sorozat feliratok kezelése: külön a biztosan magyar attached_subtitles és a forrásban lévő feliratok
+        attached_set: set[Path] = set()
         all_subs: List[Path] = []
         if attached_subtitles:
-            all_subs.extend([s for s in attached_subtitles if s.exists()])
+            for s in attached_subtitles:
+                if s.exists():
+                    attached_set.add(s)
+                    all_subs.append(s)
         for s in self._find_subtitle_files(source_path):
             if s not in all_subs:
                 all_subs.append(s)
@@ -272,16 +303,21 @@ class MediaOrganizer:
             season_folder = series_dir / f"Season {target_season:02d}"
             season_folder.mkdir(parents=True, exist_ok=True)
 
+            is_foreign = (sub_file not in attached_set) and self._is_foreign_subtitle_file(sub_file)
+            if is_foreign:
+                self.last_has_foreign_sub = True
+            ext_tag = ".en.srt" if is_foreign else ".hu.srt"
+
             if sub_e:
-                dest_sub_name = f"{clean_show_title} - S{target_season:02d}E{sub_e:02d}.hu.srt"
+                dest_sub_name = f"{clean_show_title} - S{target_season:02d}E{sub_e:02d}{ext_tag}"
             elif len(video_files) == 1:
                 # Egyetlen epizód esetén hozzákötjük a videó nevéhez
                 single_s, single_e = self._extract_season_episode(video_files[0].name)
                 s_tag = single_s or target_season
                 e_tag = single_e or 1
-                dest_sub_name = f"{clean_show_title} - S{s_tag:02d}E{e_tag:02d}.hu.srt"
+                dest_sub_name = f"{clean_show_title} - S{s_tag:02d}E{e_tag:02d}{ext_tag}"
             else:
-                dest_sub_name = f"{self._sanitize_filename(sub_file.stem)}.hu.srt"
+                dest_sub_name = f"{self._sanitize_filename(sub_file.stem)}{ext_tag}"
 
             dest_sub_path = season_folder / dest_sub_name
             if not dest_sub_path.exists() and self._place_file(sub_file, dest_sub_path):

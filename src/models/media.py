@@ -1,30 +1,38 @@
 import re
 from enum import Enum
 from typing import Any, Dict, List, Optional
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr
+
+_RE_SEASON_PACK = re.compile(r"[sS](\d{1,2})\s*[-–]\s*[sS]?(\d{1,2})")
+_RE_COMPLETE_PACK = re.compile(r"\b(complete|teljes\s*sorozat|pack)\b", re.IGNORECASE)
+_RE_PACK_WORD = re.compile(r"\b(pack|complete|teljes\s*sorozat)\b", re.IGNORECASE)
+_RE_SEASON_S = re.compile(r"[sS](\d{1,2})")
+_RE_SEASON_HU1 = re.compile(r"(\d{1,2})\.?\s*[eé]vad", re.IGNORECASE)
+_RE_SEASON_HU2 = re.compile(r"[eé]vad\s*(\d{1,2})", re.IGNORECASE)
+_RE_IS_CAM = re.compile(r"\b(CAM|HDCAM|TS|TELESYNC|TELECINE|TC|SCREENER|SCR)\b")
 
 
 def extract_season_tag(title: str) -> Optional[str]:
     """Kinyeri a formázott évad címkét a release címéből (pl. 'S08 (8. Évad)', 'S01-S08 Csomag')."""
-    m_pack = re.search(r'[sS](\d{1,2})\s*[-–]\s*[sS]?(\d{1,2})', title)
+    m_pack = _RE_SEASON_PACK.search(title)
     if m_pack:
         return f"S{int(m_pack.group(1)):02d}-S{int(m_pack.group(2)):02d} Csomag"
-    if re.search(r'\b(complete|teljes\s*sorozat|pack)\b', title, re.IGNORECASE):
+    if _RE_COMPLETE_PACK.search(title):
         return "Teljes Sorozat"
 
-    m_s = re.search(r'[sS](\d{1,2})', title)
+    m_s = _RE_SEASON_S.search(title)
     if m_s:
         s_val = int(m_s.group(1))
         if 1 <= s_val <= 50:
             return f"S{s_val:02d} ({s_val}. Évad)"
 
-    m_hu = re.search(r'(\d{1,2})\.?\s*[eé]vad', title, re.IGNORECASE)
+    m_hu = _RE_SEASON_HU1.search(title)
     if m_hu:
         s_val = int(m_hu.group(1))
         if 1 <= s_val <= 50:
             return f"S{s_val:02d} ({s_val}. Évad)"
 
-    m_hu2 = re.search(r'[eé]vad\s*(\d{1,2})', title, re.IGNORECASE)
+    m_hu2 = _RE_SEASON_HU2.search(title)
     if m_hu2:
         s_val = int(m_hu2.group(1))
         if 1 <= s_val <= 50:
@@ -35,23 +43,23 @@ def extract_season_tag(title: str) -> Optional[str]:
 
 def extract_season_num(title: str) -> Optional[int]:
     """Kinyeri az évad sorszámát egész számként. Csomag / teljes sorozat esetén -1."""
-    m_pack = re.search(r'[sS](\d{1,2})\s*[-–]\s*[sS]?(\d{1,2})', title)
-    if m_pack or re.search(r'\b(complete|teljes\s*sorozat|pack)\b', title, re.IGNORECASE):
+    m_pack = _RE_SEASON_PACK.search(title)
+    if m_pack or _RE_COMPLETE_PACK.search(title):
         return -1
 
-    m_s = re.search(r'[sS](\d{1,2})', title)
+    m_s = _RE_SEASON_S.search(title)
     if m_s:
         s_val = int(m_s.group(1))
         if 1 <= s_val <= 50:
             return s_val
 
-    m_hu = re.search(r'(\d{1,2})\.?\s*[eé]vad', title, re.IGNORECASE)
+    m_hu = _RE_SEASON_HU1.search(title)
     if m_hu:
         s_val = int(m_hu.group(1))
         if 1 <= s_val <= 50:
             return s_val
 
-    m_hu2 = re.search(r'[eé]vad\s*(\d{1,2})', title, re.IGNORECASE)
+    m_hu2 = _RE_SEASON_HU2.search(title)
     if m_hu2:
         s_val = int(m_hu2.group(1))
         if 1 <= s_val <= 50:
@@ -111,7 +119,7 @@ def parse_release_specs(title: str, category: str = "", size_bytes: int = 0) -> 
         resolution = "HD"
 
     # 2. Forrás / Kiadás
-    is_cam = bool(re.search(r'\b(CAM|HDCAM|TS|TELESYNC|TELECINE|TC|SCREENER|SCR)\b', t_up))
+    is_cam = bool(_RE_IS_CAM.search(t_up))
     if is_cam:
         source = "CAM (Mozis)"
     elif "REMUX" in t_up:
@@ -167,7 +175,7 @@ def parse_release_specs(title: str, category: str = "", size_bytes: int = 0) -> 
     else:
         codec = "H.264"
 
-    is_pack = bool(extract_season_num(title) == -1 or re.search(r'\b(pack|complete|teljes\s*sorozat)\b', t_up))
+    is_pack = bool(extract_season_num(title) == -1 or _RE_PACK_WORD.search(t_up))
 
     return {
         "resolution": resolution,
@@ -196,17 +204,25 @@ class TorrentRelease(BaseModel):
     download_url: Optional[str] = Field(default=None, description="Letöltési URL vagy .torrent elérési út")
     imdb_id: Optional[str] = Field(default=None, description="nCore adatlapon lévő IMDb kód")
 
+    _prop_cache: Dict[str, Any] = PrivateAttr(default_factory=dict)
+
     @property
     def season_tag(self) -> Optional[str]:
-        return extract_season_tag(self.title)
+        if "season_tag" not in self._prop_cache:
+            self._prop_cache["season_tag"] = extract_season_tag(self.title)
+        return self._prop_cache["season_tag"]
 
     @property
     def season_num(self) -> Optional[int]:
-        return extract_season_num(self.title)
+        if "season_num" not in self._prop_cache:
+            self._prop_cache["season_num"] = extract_season_num(self.title)
+        return self._prop_cache["season_num"]
 
     @property
     def specs(self) -> dict:
-        return parse_release_specs(self.title, self.category, self.size_bytes)
+        if "specs" not in self._prop_cache:
+            self._prop_cache["specs"] = parse_release_specs(self.title, self.category, self.size_bytes)
+        return self._prop_cache["specs"]
 
     @property
     def is_cam(self) -> bool:

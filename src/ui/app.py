@@ -6,12 +6,17 @@ from pathlib import Path
 import streamlit as st
 
 from src.config.settings import get_settings, save_settings
+from src.core.error_backlog import get_error_backlog
 from src.core.logger import setup_logging, get_log_text, clear_memory_logs
 from src.core.orchestrator import Orchestrator
 from src.models.media import MediaItem, MediaType, TorrentRelease
+from src.services.ai_subtitle_service import AISubtitleService
 from src.services.diagnostic_service import DiagnosticService
+from src.services.jellyfin_service import JellyfinService
+from src.services.media_server_manager import MediaServerManager
 from src.services.ncore_service import NcoreService
 from src.services.plex_service import PlexService
+from src.services.subtitle_service import SubtitleService
 from src.services.tmdb_service import TMDBService
 from src.services.torrent_service import TorrentService
 from src.ui.styles import apply_custom_styles, get_app_header_html, get_mobile_hint_html
@@ -21,7 +26,7 @@ setup_logging()
 
 # Oldal konfiguráció (széles elrendezés, sötét téma, mobilbarát nézet)
 st.set_page_config(
-    page_title="Ncore Média Letöltő v2.0.0",
+    page_title="Ncore Média Letöltő v2.1.0",
     page_icon="🎬",
     layout="wide",
     initial_sidebar_state="collapsed",
@@ -43,6 +48,12 @@ def get_orchestrator() -> Orchestrator:
     if not hasattr(orch, "watchlist_sync") or orch.watchlist_sync is None:
         from src.core.watchlist_sync import WatchlistSyncService
         orch.watchlist_sync = WatchlistSyncService()
+    if not hasattr(orch, "jellyfin_service") or orch.jellyfin_service is None:
+        orch.jellyfin_service = JellyfinService()
+    if not hasattr(orch, "media_server") or orch.media_server is None:
+        orch.media_server = MediaServerManager(orchestrator=orch)
+    if not hasattr(orch, "ai_subtitle_service") or orch.ai_subtitle_service is None:
+        orch.ai_subtitle_service = AISubtitleService(subtitle_service=orch.subtitle_service)
     return orch
 
 
@@ -385,18 +396,27 @@ def show_download_confirm_dialog(
                 <div style="background: rgba(14, 165, 233, 0.12); border: 1px solid #0ea5e9; 
                             border-radius: 8px; padding: 10px 14px; margin-bottom: 12px;">
                     <div style="color: #38bdf8; font-weight: bold; font-size: 0.95rem;">
-                        💬 Automatikus Magyar Felirat Csatolás (.hu.srt)
+                        💬 Automatikus Magyar Felirat Csatolás + Lokális AI Fordító (.hu.srt)
                     </div>
-                    <div style="color: #cbd5e1; font-size: 0.82rem; margin-top: 4px; line-height: 1.4;">
-                        &bull; <b>Forrás:</b> Feliratok.info (elsődleges) és OpenSubtitles (tartalék).<br>
-                        &bull; <b>Hitelesség & Időzítés:</b> A rendszer a release neve alapján ({specs['resolution']} {specs['source']}) pontosan illeszkedő feliratot választ.<br>
-                        &bull; <b>Elhelyezés:</b> A videofájl mellé kerül UTF-8 kódolással (<code>{item.title_hu}.hu.srt</code>), így a Plex és az okostévék azonnal felajánlják!<br>
-                        &bull; <b>Saját felirat feltöltése:</b> Ha az automatika nem találna feliratot, a letöltési előzményekben a böngészőből saját <code>.srt</code> fájlt is csatolhatsz hozzá!
+                    <div style="color: #cbd5e1; font-size: 0.82rem; margin-top: 4px; line-height: 1.45;">
+                        &bull; <b>1. Online keresés:</b> Feliratok.eu, Subirat.net és OpenSubtitles ellenőrzése ({specs['resolution']} {specs['source']} egyezéssel).<br>
+                        &bull; <b>2. Lokális AI Fordítás (Gemini-AI_plexfordító):</b> Ha nincs kész magyar felirat, vagy a kiadásban csak angol/idegen nyelvű felirat található, a rendszer automatikusan kinyeri és magyarra fordítja.<br>
+                        &bull; <b>Elhelyezés:</b> A videofájl mellé kerül UTF-8 kódolással (<code>{item.title_hu}.hu.srt</code>), így a Plex és a Jellyfin azonnal felismeri!<br>
+                        &bull; <b>Kézi feltöltés:</b> Ha idegen nyelvű <code>.srt</code> fájlt töltesz fel, a program felismeri és magyarra fordítja.
                     </div>
                 </div>
                 """,
                 unsafe_allow_html=True,
             )
+            ai_dlg_st = orchestrator.ai_subtitle_service.get_status_summary()
+            if ai_dlg_st.get("ready"):
+                st.success(
+                    f"Lokális Gemini-AI_plexfordító: Aktív és készen áll ({ai_dlg_st.get('provider')} / {ai_dlg_st.get('model')})"
+                )
+            else:
+                st.warning(
+                    "Tipp: Az automatikus AI fordításhoz add meg a Gemini vagy OpenAI API kulcsot a Rendszer & Beállítások fülön (vagy indítsd el az Ollamát)!"
+                )
 
         # 2. Minőség és Méret adatok
         st.markdown(
@@ -451,14 +471,18 @@ def show_collection_dialog(collection_id: int, orchestrator: Orchestrator):
 
     coll_name = coll.get("name", "Filmgyűjtemény")
     parts = coll.get("parts", [])
+    srv_label = orchestrator.media_server.display_label()
 
-    # Plex könyvtár-összehasonlítás a gyors memóriagyorsítótárral
+    # Médiaszerver könyvtár-összehasonlítás a gyors memóriagyorsítótárral
     existing_in_plex = []
     missing_parts = []
-    if orchestrator.plex_service.is_configured:
+    if orchestrator.media_server.is_configured:
+        orchestrator.media_server.preload_library_index()
         for p in parts:
             try:
-                if orchestrator.plex_service.has_media(p.title_hu, p.year, alt_title=p.title_en):
+                if orchestrator.media_server.has_media(
+                    p.title_hu, p.year, alt_title=p.title_en, imdb_id=p.imdb_id, tmdb_id=p.tmdb_id
+                ):
                     existing_in_plex.append(p)
                 else:
                     missing_parts.append(p)
@@ -480,12 +504,12 @@ def show_collection_dialog(collection_id: int, orchestrator: Orchestrator):
         if existing_in_plex:
             st.markdown(
                 f"<div style='background: rgba(16, 185, 129, 0.12); border-left: 3px solid #10b981; padding: 6px 12px; border-radius: 6px; font-size: 0.85rem; color: #6ee7b7; margin-bottom: 12px;'>"
-                f"🍿 <b>{len(existing_in_plex)} / {len(parts)} film</b> már megtalálható a Plex szervereden!"
+                f"<b>{len(existing_in_plex)} / {len(parts)} film</b> már megtalálható a médiakönyvtáradban ({srv_label})!"
                 f"</div>",
                 unsafe_allow_html=True,
             )
 
-        btn_label = f"🚀 Hiányzó részek letöltése ({len(missing_parts)} db film)" if missing_parts else "🍿 Az összes rész már a Plexben van!"
+        btn_label = f"🚀 Hiányzó részek letöltése ({len(missing_parts)} db film)" if missing_parts else f"Az összes rész már elérhető ({srv_label})!"
         btn_type = "primary" if missing_parts else "secondary"
         if st.button(btn_label, type=btn_type, use_container_width=True, key=f"btn_dl_all_coll_{collection_id}", disabled=(len(missing_parts) == 0)):
             with st.spinner(f"A(z) {coll_name} hiányzó filmjeinek felkutatása nCore-on és beküldése..."):
@@ -504,7 +528,7 @@ def show_collection_dialog(collection_id: int, orchestrator: Orchestrator):
         with part_cols[p_idx % 2]:
             is_in_plex = any(ep.tmdb_id == p_item.tmdb_id for ep in existing_in_plex)
             if is_in_plex:
-                st.markdown("<div style='display: inline-block; background: rgba(16, 185, 129, 0.2); color: #34d399; font-size: 0.78rem; font-weight: 600; padding: 2px 8px; border-radius: 4px; margin-bottom: 4px;'>🍿 Már a Plexben</div>", unsafe_allow_html=True)
+                st.markdown(f"<div style='display: inline-block; background: rgba(16, 185, 129, 0.2); color: #34d399; font-size: 0.78rem; font-weight: 600; padding: 2px 8px; border-radius: 4px; margin-bottom: 4px;'>Már megvan ({srv_label})</div>", unsafe_allow_html=True)
             render_media_card(p_item, orchestrator, key_prefix=f"coll_{collection_id}_{p_idx}_{p_item.tmdb_id}")
 
 
@@ -702,14 +726,25 @@ def render_media_card(item: MediaItem, orchestrator: Orchestrator, key_prefix: s
             type_tag = "🎬 Film" if item.media_type == MediaType.MOVIE else "📺 Sorozat"
             year_txt = f"({item.year})" if item.year else ""
             rating_txt = f"⭐ {item.rating}/10" if item.rating else ""
-            in_plex = orchestrator.plex_service.has_media(item.title_hu, item.year, alt_title=item.title_en)
+            presence = orchestrator.media_server.has_media_detailed(
+                item.title_hu,
+                item.year,
+                alt_title=item.title_en,
+                imdb_id=item.imdb_id,
+                tmdb_id=item.tmdb_id,
+            )
             plex_url = orchestrator.settings.PLEX_SERVER_URL
-            plex_badge = f"<a href='{plex_url}' target='_blank' style='background: #059669; color: white; padding: 2px 7px; border-radius: 4px; font-size: 0.72rem; text-decoration: none; margin-left: 6px;' title='Megnyitás a Plexben'>✅ Plexben van ▶️</a>" if in_plex else ""
+            jf_url = getattr(orchestrator.settings, "JELLYFIN_SERVER_URL", "http://localhost:8096")
+            server_badges = ""
+            if presence["in_plex"]:
+                server_badges += f"<a href='{plex_url}' target='_blank' style='background: #059669; color: white; padding: 2px 7px; border-radius: 4px; font-size: 0.72rem; text-decoration: none; margin-left: 6px;' title='Megnyitás a Plexben'>✅ Plexben van ▶️</a>"
+            if presence["in_jellyfin"]:
+                server_badges += f"<a href='{jf_url}' target='_blank' style='background: #7c3aed; color: white; padding: 2px 7px; border-radius: 4px; font-size: 0.72rem; text-decoration: none; margin-left: 6px;' title='Megnyitás Jellyfinben'>🟣 Jellyfinben van ▶️</a>"
 
             show_en = bool(item.title_en and item.title_en.strip().lower() != item.title_hu.strip().lower())
             en_txt = f"<span style='color: #94a3b8; font-weight: normal; font-size: 0.88em;'>({item.title_en})</span> " if show_en else ""
 
-            st.markdown(f"<div class='movie-title'>{item.title_hu} {en_txt}{year_txt}{plex_badge}</div>", unsafe_allow_html=True)
+            st.markdown(f"<div class='movie-title'>{item.title_hu} {en_txt}{year_txt}{server_badges}</div>", unsafe_allow_html=True)
             genres_txt = f" | <i>{', '.join(item.genres[:3])}</i>" if item.genres else ""
             st.markdown(
                 f"<div class='movie-meta'><b>{type_tag}</b> | {rating_txt}{genres_txt}</div>",
@@ -1227,9 +1262,45 @@ def fetch_browse_items(
 @st.fragment(run_every=3)
 def render_live_top_download_ticker(orchestrator: Orchestrator):
     """
-    Fejléc alatt automatikusan megjelenő élő letöltés- és másolás-jelző sáv.
-    Minden fülön látható, és 3 másodpercenként magától frissül a százalékkal, sebességgel és célkönyvtárral.
+    Fejléc alatt automatikusan megjelenő élő letöltés-, AI feliratfordítás- és másolás-jelző sáv.
+    Minden fülön látható, és 3 másodpercenként magától frissül.
     """
+    # 0. Ha a lokális Gemini-AI_plexfordító éppen fordít vagy az elmúlt 20 mp-ben végzett
+    try:
+        ai_jobs = orchestrator.ai_subtitle_service.get_active_or_recent_jobs(recent_seconds=20.0)
+        for job in ai_jobs[:2]:
+            j_status = job.get("status")
+            j_title = job.get("title", "Média")
+            j_pct = float(job.get("percent", 0.0) or 0.0)
+            j_msg = job.get("message", "")
+            j_model = job.get("model", "")
+            if j_status in {"queued", "running"}:
+                st.markdown(
+                    f"""
+                    <div style="background: linear-gradient(90deg, rgba(124, 58, 237, 0.22) 0%, rgba(30, 41, 59, 0.6) 100%);
+                                border: 1px solid #8b5cf6; border-radius: 10px; padding: 10px 14px; margin-bottom: 10px;">
+                        <div style="display: flex; justify-content: space-between; align-items: center; font-size: 0.92rem; color: #f8fafc;">
+                            <div>
+                                🧠 <b>Lokális AI Feliratfordító (Gemini-AI_plexfordító) dolgozik:</b>
+                                <span style="color: #c4b5fd; font-weight: 600;">{j_title}</span>
+                            </div>
+                            <div style="font-weight: bold; color: #c4b5fd;">
+                                {j_pct:.0f}% • {j_model}
+                            </div>
+                        </div>
+                        <div style="font-size: 0.78rem; color: #cbd5e1; margin-top: 3px;">
+                            {j_msg}
+                        </div>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
+                st.progress(min(1.0, max(0.02, j_pct / 100.0)))
+            elif j_status == "completed":
+                st.success(f"✅ AI Magyar Felirat Elkészült ({j_title}): .hu.srt elmentve és frissítve a médiaszerveren!")
+    except Exception:
+        pass
+
     # 1. Ha éppen fájl másolódik át a Plex célmappába lemezek között
     try:
         transfer = orchestrator.get_transfer_progress()
@@ -1272,7 +1343,7 @@ def render_live_top_download_ticker(orchestrator: Orchestrator):
         pass
 
     try:
-        downloads = orchestrator.get_active_downloads(include_all=True)
+        downloads = orchestrator.get_live_downloads_snapshot(include_all=True)
     except Exception:
         return
 
@@ -1368,7 +1439,8 @@ def render_active_downloads_section(orchestrator: Orchestrator):
     except Exception:
         pass
 
-    downloads = orchestrator.get_active_downloads(include_all=True)
+    orchestrator.maybe_process_tasks_throttled(min_interval_sec=15.0)
+    downloads = orchestrator.get_live_downloads_snapshot(include_all=True)
 
     c_live1, c_live2, c_live3 = st.columns([3, 1, 1])
     with c_live1:
@@ -1421,10 +1493,8 @@ def render_active_downloads_section(orchestrator: Orchestrator):
                 st.progress(min(1.0, max(0.0, progress / 100.0)))
                 st.caption(f"Állapot: **{item['state']}** | Letöltés: **{dl_str}** | Feltöltés: **{up_str}** | Hátralévő idő: **{eta_str}**")
 
-                matching_task = next(
-                    (t for t in getattr(orchestrator, "tasks", [])
-                     if t.get("torrent_hash") == item.get("hash") or t.get("release", {}).get("title") == item.get("name")),
-                    None,
+                matching_task = orchestrator.get_task_by_hash_or_title(
+                    item.get("hash"), item.get("name")
                 )
 
                 if matching_task:
@@ -1458,30 +1528,86 @@ def render_active_downloads_section(orchestrator: Orchestrator):
                             unsafe_allow_html=True,
                         )
                     else:
-                        st.markdown(
-                            "<div style='font-size: 0.78rem; color: #ef4444; margin-top: 3px; font-weight: 600;'>"
-                            "💬 <b>Magyar felirat:</b> ⚠️ Nincs csatolva (lent kereshetsz vagy feltölthetsz hozzá sajátot)!"
-                            "</div>",
-                            unsafe_allow_html=True,
-                        )
+                        ai_status_val = matching_task.get("ai_subtitle_status")
+                        ai_note_val = matching_task.get("ai_subtitle_note")
+                        has_foreign = bool(matching_task.get("foreign_subtitle_detected"))
+                        ai_job_act = orchestrator.ai_subtitle_service.get_job_status(task_id)
+                        ai_ready_now = orchestrator.ai_subtitle_service.is_ready_for_translation()
 
-                    # Kézi feliratkezelő lenyíló ablak eredeti nyelvű kiadásoknál
+                        if ai_job_act and ai_job_act.get("status") in {"queued", "running"}:
+                            j_pct = max(0.02, min(1.0, float(ai_job_act.get("percent", 0.0)) / 100.0))
+                            st.progress(
+                                j_pct,
+                                text=f"🧠 Lokális Gemini-AI_plexfordító dolgozik: {ai_job_act.get('message', 'Fordítás magyarra...')}",
+                            )
+                        elif ai_status_val == "needs_api_key":
+                            st.markdown(
+                                f"<div style='font-size: 0.78rem; color: #fbbf24; margin-top: 3px; font-weight: 600;'>"
+                                f"⚠️ {ai_note_val or 'Idegen nyelvű felirat/kiadás észlelve — az automata fordításhoz add meg az API kulcsot a Beállításokban!'}"
+                                f"</div>",
+                                unsafe_allow_html=True,
+                            )
+                        elif ai_status_val == "failed":
+                            st.markdown(
+                                f"<div style='font-size: 0.78rem; color: #f87171; margin-top: 3px; font-weight: 600;'>"
+                                f"⚠️ AI fordító visszajelzés: {ai_note_val or 'Nem található angol forrásfelirat — próbáld a Whisper STT opciót!'}"
+                                f"</div>",
+                                unsafe_allow_html=True,
+                            )
+                        elif has_foreign or (not is_completed and ai_ready_now):
+                            info_msg = (
+                                "🧠 Nem magyar (idegen nyelvű) felirat észlelve — letöltés/rendezés után a lokális Gemini-AI_plexfordító automatikusan magyarra fordítja!"
+                                if has_foreign
+                                else "🧠 Online magyar felirat még nincs — a letöltés végeztével a lokális Gemini-AI_plexfordító automatikusan megvizsgálja a videót, és az angol/idegen feliratból magyar .hu.srt-t készít!"
+                            )
+                            st.markdown(
+                                f"<div style='font-size: 0.78rem; color: #38bdf8; margin-top: 3px; font-weight: 600;'>{info_msg}</div>",
+                                unsafe_allow_html=True,
+                            )
+                        else:
+                            st.markdown(
+                                "<div style='font-size: 0.78rem; color: #ef4444; margin-top: 3px; font-weight: 600;'>"
+                                "💬 <b>Magyar felirat:</b> ⚠️ Nincs csatolva (lent kereshetsz, fordíthatsz AI-val vagy feltölthetsz sajátot)!"
+                                "</div>",
+                                unsafe_allow_html=True,
+                            )
+
+                    # Kézi és AI feliratkezelő (nem-beágyazott popoverrel, így Streamlitben sosem dob expander hibát!)
                     if not has_hun and task_id:
-                        with st.expander(
-                            f"💬 Felirat Kezelő & Saját .srt feltöltése ({'✅ Csatolva' if sub_p else '⚠️ Felirat szükséges'})",
-                            expanded=False,
-                        ):
+                        pop_label = f"💬 Felirat Kezelő & AI Fordító ({'✅ Csatolva' if sub_p else '⚠️ Felirat szükséges'})"
+                        sub_panel_ctx = (
+                            st.popover(pop_label, use_container_width=True)
+                            if hasattr(st, "popover")
+                            else st.container(border=True)
+                        )
+                        with sub_panel_ctx:
                             c_f1, c_f2 = st.columns([1, 1.2])
                             with c_f1:
-                                st.caption("🔍 Automatikus keresés online:")
+                                st.caption("🔍 Online keresés & Gemini AI:")
                                 if st.button("🔄 Keresés most", key=f"act_sub_btn_{task_id}", use_container_width=True):
                                     with st.spinner("Keresés Feliratok.eu-n, Subirat.net-en és OpenSubtitles-on..."):
                                         s_res = orchestrator.attach_or_update_subtitle(task_id)
                                         if s_res.get("success"):
                                             st.success(s_res["message"])
-                                            st.rerun()
+                                            st.rerun(scope="fragment")
                                         else:
                                             st.warning(s_res["message"])
+                                act_whisper = st.checkbox(
+                                    "🎙️ Hangból is (Whisper STT)",
+                                    value=bool(getattr(orchestrator.settings, "AI_SUBTITLER_ALLOW_WHISPER_STT", False)),
+                                    key=f"act_ai_wh_{task_id}",
+                                )
+                                if st.button("🧠 AI Felirat Készítése (Gemini)", key=f"act_ai_btn_{task_id}", use_container_width=True):
+                                    a_res = orchestrator.generate_ai_subtitle_for_task(
+                                        task_id,
+                                        allow_whisper=act_whisper,
+                                        async_background=True,
+                                    )
+                                    if a_res.get("success"):
+                                        st.success(a_res["message"])
+                                        st.rerun(scope="fragment")
+                                    else:
+                                        st.warning(a_res["message"])
                             with c_f2:
                                 st.caption("📤 Saját felirat (.srt vagy .zip):")
                                 up_sub = st.file_uploader(
@@ -1491,12 +1617,27 @@ def render_active_downloads_section(orchestrator: Orchestrator):
                                     label_visibility="collapsed",
                                 )
                                 if up_sub is not None:
+                                    raw_act_bytes = up_sub.getvalue()
+                                    act_preview = SubtitleService._decode_hungarian_text(raw_act_bytes) if not raw_act_bytes.startswith(b"PK\x03\x04") else ""
+                                    is_hu_act = SubtitleService.is_probably_hungarian_srt(act_preview) if act_preview else True
+                                    if not is_hu_act:
+                                        st.info("Nem magyar felirat észlelve — csatolás előtt AI magyarra fordítja!")
+                                    do_act_ai = st.checkbox(
+                                        "🧠 Lefordítás magyarra AI-val",
+                                        value=(not is_hu_act),
+                                        key=f"act_sub_ai_tr_{task_id}",
+                                    )
                                     if st.button("💾 Csatolás a filmhez", key=f"act_sub_save_{task_id}", type="primary", use_container_width=True):
-                                        with st.spinner("Felirat UTF-8 kódolása és csatolása..."):
-                                            m_res = orchestrator.attach_manual_subtitle(task_id, up_sub.name, up_sub.getvalue())
+                                        with st.spinner("Felirat feldolgozása és csatolása..."):
+                                            m_res = orchestrator.attach_manual_subtitle(
+                                                task_id,
+                                                up_sub.name,
+                                                raw_act_bytes,
+                                                translate_with_ai=do_act_ai,
+                                            )
                                             if m_res.get("success"):
                                                 st.success(m_res["message"])
-                                                st.rerun()
+                                                st.rerun(scope="fragment")
                                             else:
                                                 st.error(m_res["message"])
 
@@ -1615,13 +1756,20 @@ def main():
     sub_radar_count = len(orchestrator.subtitle_radar.get_monitoring())
     audio_radar_count = len(orchestrator.audio_radar.get_monitoring())
     total_radar_count = radar_count + series_radar_count + sub_radar_count + audio_radar_count
+    backlog_summary = get_error_backlog().get_summary_counts()
+    unresolved_err_cnt = backlog_summary.get("unresolved", 0)
+    debug_tab_label = (
+        f"🛠️ Hibakeresés & Backlog ({unresolved_err_cnt})"
+        if unresolved_err_cnt > 0
+        else "🛠️ Hibakeresés & Backlog"
+    )
     tab_search, tab_radar, tab_watchlist, tab_downloads, tab_status, tab_debug = st.tabs([
         "🔍 Film & Sorozat Keresés",
         f"🔔 Radar ({total_radar_count})",
         f"⭐ Kívánságlista ({wl_count})",
         "📥 Letöltések Állapota",
         "⚙️ Rendszer & Beállítások",
-        "🛠️ Hibakeresés & Logok",
+        debug_tab_label,
     ])
 
     # ==============================================================
@@ -1893,7 +2041,8 @@ def main():
                 show_only_available = st.toggle("🎯 Csak nCore-on elérhetők", key="toggle_browse_only_available")
 
             with chk_col3:
-                hide_in_plex = st.toggle("🙈 Hiányzók (nincs Plexben)", key="toggle_browse_hide_in_plex")
+                srv_lbl = orchestrator.media_server.display_label()
+                hide_in_plex = st.toggle(f"🙈 Hiányzók (nincs {srv_lbl}-ben)", key="toggle_browse_hide_in_plex")
 
             with chk_col4:
                 checked_cnt = sum(1 for it in accumulated_items if f"cached_releases_{it.tmdb_id}" in st.session_state)
@@ -1903,12 +2052,18 @@ def main():
                 else:
                     st.caption("ℹ️ Kattints az ellenőrzésre!")
 
+            # Előzetes könyvtár-index betöltés a villámgyors <1 ms kártyaszűréshez
+            if orchestrator.media_server.is_configured:
+                orchestrator.media_server.preload_library_index()
+
             # 4. Kártyák Megjelenítése és Szűrése
             display_items = accumulated_items
             if hide_in_plex:
                 display_items = [
                     it for it in display_items
-                    if not orchestrator.plex_service.has_media(it.title_hu, it.year, alt_title=it.title_en)
+                    if not orchestrator.media_server.has_media(
+                        it.title_hu, it.year, alt_title=it.title_en, imdb_id=it.imdb_id, tmdb_id=it.tmdb_id
+                    )
                 ]
 
             if show_only_available:
@@ -2190,7 +2345,7 @@ def main():
                                         last_chk = sm_entry["last_checked_at"][:16].replace("T", " ")
                                         st.caption(f"Utolsó ellenőrzés: {last_chk}")
 
-                                c_btn_s1, c_btn_s2 = st.columns(2)
+                                c_btn_s1, c_btn_s2, c_btn_s3 = st.columns([0.9, 1.0, 1.1])
                                 with c_btn_s1:
                                     if st.button("❌ Eltávolítás", key=f"btn_del_sub_{sm_idx}_{sm_entry.get('radar_id')}", use_container_width=True):
                                         orchestrator.subtitle_radar.remove(sm_entry.get("radar_id"))
@@ -2205,6 +2360,26 @@ def main():
                                             else:
                                                 st.info("Egyelőre még nincs felirat a 3 oldalon.")
                                         st.rerun()
+                                with c_btn_s3:
+                                    if st.button("🧠 AI Fordítás", key=f"btn_ai_sub_{sm_idx}_{sm_entry.get('radar_id')}", use_container_width=True):
+                                        ai_bar = st.progress(0.05, text="AI felirat-előkészítés (beágyazott / angol .srt)...")
+
+                                        def _radar_ai_cb(info: Dict[str, Any]):
+                                            pct = max(0.05, min(1.0, float(info.get("percent", 0.0)) / 100.0))
+                                            ai_bar.progress(pct, text=info.get("message", "AI fordítás folyamatban..."))
+
+                                        ai_res = orchestrator.generate_ai_subtitle_for_radar_item(
+                                            sm_entry.get("radar_id"),
+                                            allow_whisper=bool(getattr(settings, "AI_SUBTITLER_ALLOW_WHISPER_STT", False)),
+                                            progress_callback=_radar_ai_cb,
+                                        )
+                                        ai_bar.empty()
+                                        if ai_res.get("success"):
+                                            st.success(ai_res["message"])
+                                            st.balloons()
+                                            st.rerun()
+                                        else:
+                                            st.warning(ai_res.get("message", "Nem sikerült AI feliratot készíteni."))
 
                 if sub_resolved:
                     st.write("")
@@ -2346,12 +2521,14 @@ def main():
         # Lemezterület és HnR Automata Takarítási Statisztika
         stats = orchestrator.get_storage_and_hnr_stats()
 
-        # Plex-Aware Throttling élő állapotjelző
+        # Médiaszerver Aktív Lejátszás élő állapotjelző (Plex / Jellyfin)
         try:
-            if orchestrator.plex_service.has_active_playback():
-                sessions = orchestrator.plex_service.get_active_sessions()
-                playing_titles = ", ".join(s.get("title", "Film") for s in sessions)
-                st.info(f"⚡ **Plex Lejátszás Észlelve:** `{playing_titles}` &bull; A qBittorrent sebessége ideiglenesen korlátozva az akadozásmentes 4K lejátszás érdekében.")
+            if orchestrator.media_server.has_active_playback():
+                sessions = orchestrator.media_server.get_active_sessions()
+                playing_titles = ", ".join(
+                    f"[{s.get('server', 'Média')}] {s.get('title', 'Film')}" for s in sessions
+                )
+                st.info(f"⚡ **Aktív Lejátszás Észlelve:** `{playing_titles}` &bull; A qBittorrent sebessége ideiglenesen korlátozva az akadozásmentes 4K lejátszás érdekében.")
         except Exception:
             pass
 
@@ -2389,9 +2566,10 @@ def main():
             unsafe_allow_html=True,
         )
 
-        # Plex Megnézett Tartalmak Takarító Modul
-        with st.expander("🧹 Megnézett Tartalmak Takarítása & Tárhely Felszabadítás (Plex Watched Cleaner)", expanded=False):
-            st.caption("A rendszer a Plex és qBittorrent adatai alapján feltárja a már megnézett filmeket és epizódokat, amelyeknél a Hit & Run seed kötelezettség (48h) is teljesült. Egyetlen kattintással felszabadíthatod a 20-60 GB-os fájlokat!")
+        # Megnézett Tartalmak Takarító Modul (Plex & Jellyfin)
+        dl_srv_lbl = orchestrator.media_server.display_label()
+        with st.expander(f"🧹 Megnézett Tartalmak Takarítása & Tárhely Felszabadítás ({dl_srv_lbl} Watched Cleaner)", expanded=False):
+            st.caption(f"A rendszer a(z) {dl_srv_lbl} és qBittorrent adatai alapján feltárja a már megnézett filmeket és epizódokat, amelyeknél a Hit & Run seed kötelezettség (48h) is teljesült. Egyetlen kattintással felszabadíthatod a 20-60 GB-os fájlokat!")
             c_w1, c_w2 = st.columns([4, 1])
             with c_w2:
                 if st.button("🔄 Megnézettek keresése", key="btn_refresh_watched", use_container_width=True):
@@ -2404,20 +2582,21 @@ def main():
                 st.session_state["watched_items"] = watched_list
 
             if not watched_list:
-                st.info("Jelenleg nincs megnézett médiaelem a Plex könyvtárban, vagy a Plex szerver kapcsolat nem aktív.")
+                st.info(f"Jelenleg nincs megnézett médiaelem a könyvtárban, vagy a médiaszerver ({dl_srv_lbl}) nem érhető el.")
             else:
                 st.markdown(f"**Talált megnézett elemek száma:** {len(watched_list)} db")
                 for w in watched_list[:12]:
                     col_t, col_sz, col_act = st.columns([5, 2, 2])
                     with col_t:
-                        st.markdown(f"🎬 **{w['title']}** ({w.get('year') or 'N/A'})")
+                        srv_tags = ", ".join(w.get("servers") or [w.get("server", "Média")])
+                        st.markdown(f"🎬 **{w['title']}** ({w.get('year') or 'N/A'}) &bull; `{srv_tags}`")
                         hnr_status = "✅ 48h HnR kész (biztonságos)" if w.get("is_hnr_done") else "⏳ HnR seed még tart"
                         st.caption(f"Megnézve: **{w['last_viewed_at']}** &bull; {hnr_status}")
                     with col_sz:
                         st.markdown(f"💾 **{w['size_human']}**")
                     with col_act:
                         del_key = f"del_watched_{w['rating_key']}_{w['title'][:10]}"
-                        if st.button("🗑️ Törlés", key=del_key, use_container_width=True, help="Törli a fájlt a merevlemezről, eltávolítja a torrentet és frissíti a Plexet!"):
+                        if st.button("🗑️ Törlés", key=del_key, use_container_width=True, help="Törli a fájlt a merevlemezről, eltávolítja a torrentet és frissíti a médiaszervert!"):
                             with st.spinner("Törlés folyamatban..."):
                                 d_res = orchestrator.delete_watched_plex_media(rating_key=w["rating_key"], file_paths=w["file_paths"])
                                 if d_res.get("success"):
@@ -2432,11 +2611,11 @@ def main():
             if st.button("🔄 Állapot frissítése & Kész rendezése", type="primary", use_container_width=True, key="btn_check_tasks_now"):
                 with st.spinner("Letöltések ellenőrzése és rendezése..."):
                     updated = orchestrator.check_and_process_tasks()
-                    orchestrator.plex_service.refresh_library()
-                    st.success("✅ Letöltések ellenőrizve és a Plex könyvtár frissítve!")
+                    orchestrator.media_server.refresh_library()
+                    st.success(f"✅ Letöltések ellenőrizve és a médiakönyvtár ({dl_srv_lbl}) frissítve!")
                     st.rerun()
         with btn_sync_c2:
-            if st.button("🔍 Meglévő torrentek beolvasása", use_container_width=True, key="btn_sync_all_qb", help="Átvizsgálja a qBittorrentben lévő ÖSSZES torrentet (a meglévőket is), és azonnal elhelyezi a kész filmeket a Plexben!"):
+            if st.button("🔍 Meglévő torrentek beolvasása", use_container_width=True, key="btn_sync_all_qb", help="Átvizsgálja a qBittorrentben lévő ÖSSZES torrentet (a meglévőket is), és azonnal elhelyezi a kész filmeket a médiakönyvtárban!"):
                 with st.spinner("qBittorrent torrentek beolvasása és rendezése..."):
                     s_res = orchestrator.sync_all_qbittorrent_torrents(auto_organize=True)
                     st.success(s_res["message"])
@@ -2453,12 +2632,12 @@ def main():
                         st.info(c_res["message"])
                     st.rerun()
         with btn_sync_c4:
-            if st.button("🍿 Plex Frissítés", use_container_width=True, key="btn_plex_scan_only"):
-                with st.spinner("Plex szerver értesítése..."):
-                    if orchestrator.plex_service.refresh_library():
-                        st.success("✅ Plex frissítve!")
+            if st.button(f"🔄 {dl_srv_lbl} Frissítés", use_container_width=True, key="btn_plex_scan_only"):
+                with st.spinner(f"{dl_srv_lbl} értesítése..."):
+                    if orchestrator.media_server.refresh_library():
+                        st.success(f"✅ {dl_srv_lbl} frissítve!")
                     else:
-                        st.warning("⚠️ Nem sikerült elérni a Plex szervert.")
+                        st.warning(f"⚠️ Nem sikerült elérni a(z) {dl_srv_lbl} szervert.")
 
         st.write("")
         tab_sub_active, tab_sub_history = st.tabs([
@@ -2480,13 +2659,13 @@ def main():
                 with_sub_count = sum(
                     1 for t in history
                     if not t.get("release", {}).get("has_hungarian_audio") and (
-                        bool(t.get("subtitle_path")) or any(f.endswith(".srt") for f in t.get("destination_files", []))
+                        bool(t.get("subtitle_path")) or any(f.lower().endswith(".hu.srt") for f in t.get("destination_files", []))
                     )
                 )
                 missing_sub_count = sum(
                     1 for t in history
                     if not t.get("release", {}).get("has_hungarian_audio") and not (
-                        bool(t.get("subtitle_path")) or any(f.endswith(".srt") for f in t.get("destination_files", []))
+                        bool(t.get("subtitle_path")) or any(f.lower().endswith(".hu.srt") for f in t.get("destination_files", []))
                     )
                 )
 
@@ -2511,14 +2690,14 @@ def main():
                     filtered_history = [
                         t for t in history
                         if not t.get("release", {}).get("has_hungarian_audio") and (
-                            bool(t.get("subtitle_path")) or any(f.endswith(".srt") for f in t.get("destination_files", []))
+                            bool(t.get("subtitle_path")) or any(f.lower().endswith(".hu.srt") for f in t.get("destination_files", []))
                         )
                     ]
                 elif "Felirat hiányzik" in filter_choice:
                     filtered_history = [
                         t for t in history
                         if not t.get("release", {}).get("has_hungarian_audio") and not (
-                            bool(t.get("subtitle_path")) or any(f.endswith(".srt") for f in t.get("destination_files", []))
+                            bool(t.get("subtitle_path")) or any(f.lower().endswith(".hu.srt") for f in t.get("destination_files", []))
                         )
                     ]
 
@@ -2553,7 +2732,7 @@ def main():
 
                                 # Nyelv és Felirat Bélyegek egyértelmű színkóddal
                                 sub_badge = ""
-                                has_hun_sub = bool(task.get("subtitle_path")) or any(f.endswith(".srt") for f in task.get("destination_files", []))
+                                has_hun_sub = bool(task.get("subtitle_path")) or any(f.lower().endswith(".hu.srt") for f in task.get("destination_files", []))
                                 sub_info = task.get("subtitle_info") or {}
                                 src_label = sub_info.get("source", "Feliratok.info")
 
@@ -2631,10 +2810,24 @@ def main():
                                                     unsafe_allow_html=True,
                                                 )
 
+                                        ai_job = orchestrator.ai_subtitle_service.get_job_status(task_id)
+                                        if ai_job and ai_job.get("status") in {"queued", "running"}:
+                                            pct = max(0.02, min(1.0, float(ai_job.get("percent", 0.0)) / 100.0))
+                                            st.progress(pct, text=f"🧠 Lokális Gemini-AI_plexfordító: {ai_job.get('message', 'AI feliratfordítás a háttérben...')}")
+                                        elif not has_hun_sub:
+                                            ai_st_hist = task.get("ai_subtitle_status")
+                                            ai_note_hist = task.get("ai_subtitle_note")
+                                            if ai_st_hist == "needs_api_key":
+                                                st.warning(ai_note_hist or "Idegen nyelvű felirat észlelve — add meg a Gemini/OpenAI API kulcsot a Rendszer & Beállítások fülön az automata fordításhoz.")
+                                            elif ai_st_hist == "failed" and ai_note_hist:
+                                                st.warning(f"Lokális AI feliratfordító megjegyzés: {ai_note_hist}")
+                                            elif task.get("foreign_subtitle_detected"):
+                                                st.info("Nem magyar (idegen nyelvű) feliratot észleltünk a letöltésben — kattints az AI Felirat Készítése (Gemini) gombra a magyarításhoz!")
+
                                         f_col1, f_col2 = st.columns([1, 1.2])
                                         with f_col1:
-                                            st.markdown("###### 🔍 Online keresés:")
-                                            st.caption("3 szolgáltató ellenőrzése:")
+                                            st.markdown("###### 🔍 Online & AI Feliratkezelés:")
+                                            st.caption("3 szolgáltató ellenőrzése vagy Gemini AI fordítás:")
                                             if st.button("🔄 Újrakeresés most", key=f"hist_sub_btn_{task_id}_{h_idx}", use_container_width=True):
                                                 with st.spinner("Online felirat keresése 3 szolgáltatónál..."):
                                                     s_res = orchestrator.attach_or_update_subtitle(task_id)
@@ -2644,9 +2837,35 @@ def main():
                                                     else:
                                                         st.warning(s_res["message"])
 
+                                            use_whisper_stt = st.checkbox(
+                                                "🎙️ Hangból is (Whisper STT, ha nincs angol sáv)",
+                                                value=bool(getattr(settings, "AI_SUBTITLER_ALLOW_WHISPER_STT", False)),
+                                                key=f"hist_ai_whisper_{task_id}_{h_idx}",
+                                                help="Ha sem beágyazott, sem online angol felirat nincs, a PlexSubtitler Whisper motorjával legenerálja a hangból.",
+                                            )
+                                            if st.button("🧠 AI Felirat Készítése (Gemini)", key=f"hist_ai_btn_{task_id}_{h_idx}", use_container_width=True):
+                                                hist_ai_bar = st.progress(0.05, text="AI felirat-előkészítés (beágyazott / angol .srt)...")
+
+                                                def _hist_ai_cb(info: Dict[str, Any]):
+                                                    pct = max(0.05, min(1.0, float(info.get("percent", 0.0)) / 100.0))
+                                                    hist_ai_bar.progress(pct, text=info.get("message", "AI fordítás folyamatban..."))
+
+                                                a_res = orchestrator.generate_ai_subtitle_for_task(
+                                                    task_id,
+                                                    allow_whisper=use_whisper_stt,
+                                                    async_background=False,
+                                                    progress_callback=_hist_ai_cb,
+                                                )
+                                                hist_ai_bar.empty()
+                                                if a_res.get("success"):
+                                                    st.success(a_res["message"])
+                                                    st.rerun()
+                                                else:
+                                                    st.warning(a_res.get("message", "Nem sikerült AI feliratot készíteni."))
+
                                         with f_col2:
                                             st.markdown("###### 📤 Saját felirat feltöltése:")
-                                            st.caption("Tallózz be egy .srt vagy .zip fájlt:")
+                                            st.caption("Tallózz be egy .srt vagy .zip fájlt (angol esetén AI lefordítja):")
                                             hist_sub_up = st.file_uploader(
                                                 "Feliratfájl:",
                                                 type=["srt", "zip"],
@@ -2654,14 +2873,51 @@ def main():
                                                 label_visibility="collapsed",
                                             )
                                             if hist_sub_up is not None:
-                                                if st.button("💾 Csatolás a filmhez és Plex frissítése", key=f"hist_sub_save_{task_id}_{h_idx}", type="primary", use_container_width=True):
-                                                    with st.spinner("Felirat UTF-8 konvertálása és Plex könyvtárba másolása..."):
-                                                        m_res = orchestrator.attach_manual_subtitle(task_id, hist_sub_up.name, hist_sub_up.getvalue())
-                                                        if m_res.get("success"):
-                                                            st.success(m_res["message"])
-                                                            st.rerun()
-                                                        else:
-                                                            st.error(m_res["message"])
+                                                raw_up_bytes = hist_sub_up.getvalue()
+                                                preview_txt = ""
+                                                if raw_up_bytes.startswith(b"PK\x03\x04") or hist_sub_up.name.lower().endswith(".zip"):
+                                                    try:
+                                                        import zipfile
+                                                        with zipfile.ZipFile(io.BytesIO(raw_up_bytes)) as zf:
+                                                            srts = [n for n in zf.namelist() if n.lower().endswith(".srt") and not n.startswith("__MACOSX")]
+                                                            if srts:
+                                                                preview_txt = SubtitleService._decode_hungarian_text(zf.read(srts[0]))
+                                                    except Exception:
+                                                        preview_txt = ""
+                                                else:
+                                                    preview_txt = SubtitleService._decode_hungarian_text(raw_up_bytes)
+
+                                                is_hu_upload = SubtitleService.is_probably_hungarian_srt(preview_txt) if preview_txt else True
+                                                if not is_hu_upload:
+                                                    st.info("Idegen nyelvű feliratot érzékeltünk — az AI fordítás alapból bekapcsolva!")
+                                                do_ai_trans = st.checkbox(
+                                                    "🧠 Idegen nyelvű felirat lefordítása magyarra AI-val csatolás előtt",
+                                                    value=(not is_hu_upload),
+                                                    key=f"hist_sub_ai_tr_{task_id}_{h_idx}",
+                                                )
+
+                                                if st.button("💾 Csatolás a filmhez és Média Szerver frissítése", key=f"hist_sub_save_{task_id}_{h_idx}", type="primary", use_container_width=True):
+                                                    tr_bar = st.progress(0.05, text="Felirat előkészítése...") if do_ai_trans else None
+
+                                                    def _up_ai_cb(info: Dict[str, Any]):
+                                                        if tr_bar is not None:
+                                                            pct = max(0.05, min(1.0, float(info.get("percent", 0.0)) / 100.0))
+                                                            tr_bar.progress(pct, text=info.get("message", "AI fordítás..."))
+
+                                                    m_res = orchestrator.attach_manual_subtitle(
+                                                        task_id,
+                                                        hist_sub_up.name,
+                                                        raw_up_bytes,
+                                                        translate_with_ai=do_ai_trans,
+                                                        progress_callback=_up_ai_cb if do_ai_trans else None,
+                                                    )
+                                                    if tr_bar is not None:
+                                                        tr_bar.empty()
+                                                    if m_res.get("success"):
+                                                        st.success(m_res["message"])
+                                                        st.rerun()
+                                                    else:
+                                                        st.error(m_res["message"])
 
                             with h_col_action:
                                 if not is_plex:
@@ -2689,7 +2945,7 @@ def main():
         st.caption("Itt adhatod meg az nCore belépési adataidat, a letöltési mappákat és ellenőrizheted a kapcsolatokat.")
 
         # Gyors áttekintő státusz kártyák
-        sc1, sc2, sc3, sc4 = st.columns(4)
+        sc1, sc2, sc3, sc4, sc5 = st.columns(5)
         with sc1:
             if settings.TMDB_API_KEY:
                 st.success("TMDB: Beállítva ✅")
@@ -2704,6 +2960,9 @@ def main():
             st.info(f"qBittorrent: {settings.QBITTORRENT_HOST}")
         with sc4:
             st.info(f"Plex: {settings.PLEX_SERVER_URL}")
+        with sc5:
+            jf_url_disp = getattr(settings, "JELLYFIN_SERVER_URL", "http://localhost:8096")
+            st.info(f"Jellyfin: {jf_url_disp}")
 
         # Lemezterület információk
         temp_free = get_disk_free_gb(settings.DOWNLOAD_TEMP_DIR)
@@ -2777,6 +3036,24 @@ def main():
                 )
 
                 st.write("")
+                st.markdown("##### 🖥️ Médiaszerver Üzemmód")
+                mode_options = {
+                    "both": "Plex + Jellyfin egyszerre (Dual mód)",
+                    "plex": "Csak Plex Médiaszerver",
+                    "jellyfin": "Csak Jellyfin Médiaszerver",
+                }
+                cur_mode = str(getattr(settings, "MEDIA_SERVER_MODE", "both") or "both").lower()
+                if cur_mode not in mode_options:
+                    cur_mode = "both"
+                inp_media_mode = st.selectbox(
+                    "Aktív Médiaszerver(ek)",
+                    options=list(mode_options.keys()),
+                    index=list(mode_options.keys()).index(cur_mode),
+                    format_func=lambda k: mode_options[k],
+                    help="Dual módban mind a Plexet, mind a Jellyfint frissíti és figyeli ugyanazon média mappák fölött.",
+                )
+
+                st.write("")
                 st.markdown("##### 🍿 Plex Médiaszerver")
                 inp_plex_url = st.text_input(
                     "Plex Szerver Cím",
@@ -2786,7 +3063,33 @@ def main():
                     "Plex X-Plex-Token (opcionális)",
                     value=settings.PLEX_TOKEN or "",
                     type="password",
-                    help="A könyvtár automatikus frissítéséhez letöltés után. (Tipp: Plex Webben bármelyik film 3 pontján -> 'XML megtekintése' -> az URL legvégén másold ki a token értékét az 'X-Plex-Token=' után!)",
+                    help="A könyvtár automatikus frissítéséhez letöltés után.",
+                )
+                inp_auto_plex = st.checkbox(
+                    "Automatikus Plex könyvtárfrissítés letöltés után",
+                    value=bool(getattr(settings, "AUTO_REFRESH_PLEX", True)),
+                )
+
+                st.write("")
+                st.markdown("##### 🟣 Jellyfin Médiaszerver")
+                inp_jf_url = st.text_input(
+                    "Jellyfin Szerver Cím",
+                    value=getattr(settings, "JELLYFIN_SERVER_URL", "http://localhost:8096") or "http://localhost:8096",
+                )
+                inp_jf_key = st.text_input(
+                    "Jellyfin API Kulcs / AccessToken (opcionális)",
+                    value=getattr(settings, "JELLYFIN_API_KEY", None) or "",
+                    type="password",
+                    help="Jellyfin Vezérlőpult -> Haladó -> API kulcsok menüből, vagy lent a Jellyfin Segéddel generálva.",
+                )
+                inp_jf_user_id = st.text_input(
+                    "Jellyfin Felhasználó ID (opcionális)",
+                    value=getattr(settings, "JELLYFIN_USER_ID", None) or "",
+                    help="Ha üresen hagyod, a rendszer automatikusan felismeri az adminisztrátori profilt.",
+                )
+                inp_auto_jf = st.checkbox(
+                    "Automatikus Jellyfin könyvtárfrissítés letöltés után",
+                    value=bool(getattr(settings, "AUTO_REFRESH_JELLYFIN", True)),
                 )
 
             with col_right:
@@ -2812,17 +3115,17 @@ def main():
                 )
 
                 st.write("")
-                st.markdown("##### 📁 Mappák Elérési Útja (Meghajtók és Könyvtárak)")
+                st.markdown("##### 📁 Közös Média Mappák (Plex és Jellyfin is használhatja)")
                 inp_temp_dir = st.text_input(
                     "Ideiglenes Letöltési Mappa (qBittorrent célmappa)",
                     value=str(settings.DOWNLOAD_TEMP_DIR),
                 )
                 inp_movies_dir = st.text_input(
-                    "Plex Filmek Mappa",
+                    "Filmek Könyvtára (Plex / Jellyfin)",
                     value=str(settings.PLEX_MOVIES_DIR),
                 )
                 inp_series_dir = st.text_input(
-                    "Plex Sorozatok Mappa",
+                    "Sorozatok Könyvtára (Plex / Jellyfin)",
                     value=str(settings.PLEX_SERIES_DIR),
                 )
 
@@ -2862,6 +3165,56 @@ def main():
                     help="Ha be van kapcsolva, a letöltés gombra kattintva felugrik egy nagy ablak, ami pontosan kiírja a film szinkronját (magyar/eredeti), felbontását és méretét a téves letöltések megelőzésére.",
                 )
 
+                st.write("")
+                st.markdown("##### 🧠 Gemini AI Feliratfordító (PlexSubtitler Híd)")
+                inp_ai_enabled = st.checkbox(
+                    "Gemini AI Feliratfordító integráció engedélyezése",
+                    value=bool(getattr(settings, "AI_SUBTITLER_ENABLED", True)),
+                )
+                inp_ai_auto_fallback = st.checkbox(
+                    "Automatikus AI magyarítás, ha a 3 feliratoldalon nincs találat",
+                    value=bool(getattr(settings, "AI_SUBTITLER_AUTO_FALLBACK", True)),
+                )
+                inp_ai_allow_whisper = st.checkbox(
+                    "Automatikus Whisper hangfelismerés (STT), ha angol felirat sincs",
+                    value=bool(getattr(settings, "AI_SUBTITLER_ALLOW_WHISPER_STT", False)),
+                )
+                inp_ai_path = st.text_input(
+                    "Gemini-AI_plexfordító Projekt Mappa",
+                    value=str(getattr(settings, "AI_SUBTITLER_PATH", "C:/Users/gyuri/PycharmProjects/Gemini-AI_plexfordító")),
+                )
+                ai_prov_opts = ["auto", "google", "openai", "ollama"]
+                cur_ai_prov = str(getattr(settings, "AI_SUBTITLER_PROVIDER", "auto") or "auto").lower()
+                if cur_ai_prov not in ai_prov_opts:
+                    cur_ai_prov = "auto"
+                inp_ai_provider = st.selectbox(
+                    "AI Szolgáltató",
+                    options=ai_prov_opts,
+                    index=ai_prov_opts.index(cur_ai_prov),
+                    format_func=lambda v: {
+                        "auto": "Automatikus (PlexSubtitler settings.json alapján)",
+                        "google": "Google Gemini API",
+                        "openai": "OpenAI API",
+                        "ollama": "Lokális Ollama szerver",
+                    }[v],
+                )
+                inp_ai_model = st.text_input(
+                    "AI Modell (opcionális, üresen alapértelmezett)",
+                    value=getattr(settings, "AI_SUBTITLER_MODEL", None) or "",
+                    placeholder="pl. gemini-2.0-flash vagy gpt-4o-mini",
+                )
+                inp_ai_key = st.text_input(
+                    "Gemini / OpenAI API Kulcs (opcionális)",
+                    value=getattr(settings, "AI_SUBTITLER_API_KEY", None) or "",
+                    type="password",
+                    help="Ha a Gemini-AI_plexfordító settings.json már tartalmazza a kulcsot, elég üresen hagyni.",
+                )
+                inp_ai_base_url = st.text_input(
+                    "Ollama / Egyedi API Base URL (opcionális)",
+                    value=getattr(settings, "AI_SUBTITLER_BASE_URL", None) or "",
+                    placeholder="pl. http://localhost:11434",
+                )
+
             st.write("")
             save_button = st.form_submit_button("💾 Beállítások Mentése", type="primary", use_container_width=True)
 
@@ -2876,8 +3229,22 @@ def main():
                 "QBITTORRENT_USERNAME": inp_qbit_user.strip(),
                 "QBITTORRENT_PASSWORD": inp_qbit_pass.strip(),
                 "QBITTORRENT_EXE_PATH": inp_qbit_exe.strip(),
+                "MEDIA_SERVER_MODE": inp_media_mode,
                 "PLEX_SERVER_URL": inp_plex_url.strip(),
                 "PLEX_TOKEN": inp_plex_token.strip() if inp_plex_token else "",
+                "AUTO_REFRESH_PLEX": "true" if inp_auto_plex else "false",
+                "JELLYFIN_SERVER_URL": inp_jf_url.strip(),
+                "JELLYFIN_API_KEY": inp_jf_key.strip() if inp_jf_key else "",
+                "JELLYFIN_USER_ID": inp_jf_user_id.strip() if inp_jf_user_id else "",
+                "AUTO_REFRESH_JELLYFIN": "true" if inp_auto_jf else "false",
+                "AI_SUBTITLER_ENABLED": "true" if inp_ai_enabled else "false",
+                "AI_SUBTITLER_AUTO_FALLBACK": "true" if inp_ai_auto_fallback else "false",
+                "AI_SUBTITLER_ALLOW_WHISPER_STT": "true" if inp_ai_allow_whisper else "false",
+                "AI_SUBTITLER_PATH": inp_ai_path.strip(),
+                "AI_SUBTITLER_PROVIDER": inp_ai_provider,
+                "AI_SUBTITLER_MODEL": inp_ai_model.strip() if inp_ai_model else "",
+                "AI_SUBTITLER_API_KEY": inp_ai_key.strip() if inp_ai_key else "",
+                "AI_SUBTITLER_BASE_URL": inp_ai_base_url.strip() if inp_ai_base_url else "",
                 "DOWNLOAD_TEMP_DIR": inp_temp_dir.strip(),
                 "PLEX_MOVIES_DIR": inp_movies_dir.strip(),
                 "PLEX_SERIES_DIR": inp_series_dir.strip(),
@@ -2976,6 +3343,102 @@ def main():
                         else:
                             st.warning("⚠️ A jóváhagyás még nem történt meg a böngészőben. Nyisd meg a linket, jelentkezz be, majd kattints újra!")
 
+        # ==============================================================
+        # JELLYFIN API KULCS ÉS GYORS BELÉPÉS SEGÉD
+        # ==============================================================
+        with st.expander("🟣 Jellyfin API Kulcs & Gyors Belépés Segéd", expanded=False):
+            st.markdown(
+                """
+                <div style="background: rgba(30, 41, 59, 0.6); border: 1px solid rgba(168, 85, 247, 0.3); border-radius: 8px; padding: 12px 16px; margin-bottom: 12px; font-size: 0.88rem;">
+                    <b>Kézi API kulcs létrehozása Jellyfinben:</b><br>
+                    1. Nyisd meg a Jellyfint a böngészőben (pl. <code>http://localhost:8096</code>).<br>
+                    2. Kattints a bal felső menüre &rarr; <b>Vezérlőpult (Dashboard)</b> &rarr; <b>Haladó &rarr; API kulcsok</b>.<br>
+                    3. Kattints a <b>+</b> gombra, adj meg egy nevet (pl. <code>NcoreLetolto</code>), másold ki a kulcsot és illeszd be fent!
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+            st.caption("Vagy jelentkezz be az alábbi gyors űrlapon a Jellyfin felhasználóddal (a rendszer automatikusan lekéri és elmenti a tokent):")
+            jf_c1, jf_c2, jf_c3 = st.columns(3)
+            with jf_c1:
+                u_jf_url = st.text_input("Jellyfin Szerver URL", value=getattr(settings, "JELLYFIN_SERVER_URL", "http://localhost:8096") or "http://localhost:8096", key="inp_jf_wiz_url")
+            with jf_c2:
+                u_jf_user = st.text_input("Jellyfin Felhasználónév", key="inp_jf_wiz_user")
+            with jf_c3:
+                u_jf_pass = st.text_input("Jellyfin Jelszó", type="password", key="inp_jf_wiz_pass")
+
+            if st.button("🔑 Jellyfin Token Lekérése és Mentése", key="btn_fetch_jf_token", use_container_width=True, type="primary"):
+                with st.spinner("Kapcsolódás a Jellyfin szerverhez..."):
+                    jf_auth = JellyfinService.authenticate_by_name(u_jf_url, u_jf_user.strip(), u_jf_pass)
+                    if jf_auth.get("success"):
+                        orchestrator.jellyfin_service.save_and_apply_credentials(
+                            api_key=jf_auth["token"],
+                            server_url=jf_auth["server_url"],
+                            user_id=jf_auth.get("user_id"),
+                        )
+                        get_orchestrator.clear()
+                        st.success(f"Sikeres Jellyfin belépés mint '{jf_auth.get('username')}'! Az API token és User ID elmentve a .env fájlba.")
+                        st.rerun()
+                    else:
+                        st.error(jf_auth.get("message", "Sikertelen Jellyfin belépés."))
+
+        # ==============================================================
+        # GEMINI AI FELIRATFORDÍTÓ (PLEXSUBTITLER) SEGÉD & ÖSSZEKÖTÉS
+        # ==============================================================
+        ai_status = orchestrator.ai_subtitle_service.get_status_summary()
+        with st.expander("🧠 Gemini AI Feliratfordító (PlexSubtitler) Segéd & Összekötés", expanded=False):
+            as1, as2, as3, as4 = st.columns(4)
+            as1.metric("📁 Projekt Mappa", "Megvan ✅" if ai_status.get("project_exists") else "Hiányzik ⚠️")
+            as2.metric("⚙️ PlexSubtitler.exe", "Elérhető ✅" if ai_status.get("exe_exists") else "Csak Python mód")
+            as3.metric("🟢 Háttérfolyamat", "Fut" if ai_status.get("daemon_running") else "Készenlét")
+            as4.metric(
+                "🤖 Aktív Modell",
+                f"{ai_status.get('provider')} / {ai_status.get('model')}",
+            )
+
+            if ai_status.get("ready"):
+                st.success(
+                    f"Az AI Feliratfordító készen áll! (API kulcs forrása: `{ai_status.get('api_key_source')}`, "
+                    f"szolgáltató: `{ai_status.get('provider')}`, modell: `{ai_status.get('model')}`)"
+                )
+            else:
+                st.warning(
+                    "Az AI Feliratfordító jelenleg nem aktív fordításra: adj meg egy Gemini vagy OpenAI API kulcsot "
+                    "fent a Beállításokban (vagy a `Gemini-AI_plexfordító` app `settings.json` fájljában)."
+                )
+
+            ab1, ab2, ab3, ab4 = st.columns(4)
+            with ab1:
+                if st.button("🧪 AI Fordítás Tesztelése", key="btn_ai_test", use_container_width=True):
+                    with st.spinner("2-soros tesztfordítás küldése az AI-nak..."):
+                        t_res = orchestrator.ai_subtitle_service.test_connection()
+                        if t_res.get("success"):
+                            st.success(t_res["message"])
+                        else:
+                            st.error(t_res["message"])
+            with ab2:
+                if st.button("🔄 Beállítások Szinkronizálása", key="btn_ai_sync", use_container_width=True):
+                    s_res = orchestrator.ai_subtitle_service.sync_settings_to_external_app()
+                    if s_res.get("success"):
+                        st.success(f"{s_res['message']} (Figyelt mappák átadva: {', '.join(s_res.get('watch_dirs', []))})")
+                    else:
+                        st.error(s_res["message"])
+            with ab3:
+                if st.button("📋 Modellek Lekérdezése", key="btn_ai_models", use_container_width=True):
+                    with st.spinner("Elérhető modellek lekérdezése..."):
+                        models = orchestrator.ai_subtitle_service.list_available_models()
+                        if models:
+                            st.info(f"Elérhető modellek ({len(models)} db): `{'`, `'.join(models[:15])}`")
+                        else:
+                            st.warning("Nem sikerült modelleket lekérdezni (ellenőrizd a kulcsot vagy az Ollama szervert).")
+            with ab4:
+                if st.button("🚀 PlexSubtitler.exe Megnyitása", key="btn_ai_launch", use_container_width=True):
+                    l_res = orchestrator.ai_subtitle_service.launch_external_gui()
+                    if l_res.get("success"):
+                        st.success(l_res["message"])
+                    else:
+                        st.warning(l_res["message"])
+
         st.markdown("---")
         st.markdown("#### ⏰ Windows Rendszerindítás (Autostart)")
         st.caption(
@@ -3007,7 +3470,7 @@ def main():
         st.markdown("#### 🔍 Szolgáltatások Kapcsolatának Tesztelése")
         st.caption("Kattints a gombokra az adott kapcsolat azonnali, biztonságos ellenőrzéséhez:")
 
-        tc1, tc2, tc3, tc4 = st.columns(4)
+        tc1, tc2, tc3, tc4, tc5 = st.columns(5)
 
         with tc1:
             if st.button("🎬 TMDB Teszt", use_container_width=True):
@@ -3052,24 +3515,39 @@ def main():
                 with st.spinner("Plex kapcsolat..."):
                     if orchestrator.plex_service.refresh_library():
                         st.success(f"✅ Plex Kapcsolat sikeres!\n({settings.PLEX_SERVER_URL})")
-                    elif orchestrator.plex_service._is_configured():
+                    elif orchestrator.plex_service.is_configured:
                         st.error("❌ Plex nem válaszolt a megadott címen.")
                     else:
                         st.info("ℹ️ Plex Token nincs beállítva.")
 
+        with tc5:
+            if st.button("🟣 Jellyfin Teszt", use_container_width=True):
+                with st.spinner("Jellyfin kapcsolat..."):
+                    if not orchestrator.jellyfin_service.is_configured:
+                        st.info("ℹ️ Jellyfin API kulcs nincs beállítva.")
+                    elif orchestrator.jellyfin_service.connect():
+                        st.success(
+                            f"✅ Jellyfin Kapcsolat sikeres!\n"
+                            f"({orchestrator.jellyfin_service.server_name or 'Jellyfin'} v{orchestrator.jellyfin_service.server_version or '?'})"
+                        )
+                    else:
+                        st.error("❌ Jellyfin nem válaszolt vagy hibás az API kulcs.")
+
     # ==============================================================
-    # 4. FÜL: HIBAKERESÉS, LOGOK ÉS DIAGNOSZTIKA
+    # 4. FÜL: HIBAKERESÉS, BACKLOG ÉS DIAGNOSZTIKA
     # ==============================================================
     with tab_debug:
         st.write("")
-        st.markdown("### 🛠️ Rendszer Diagnosztika és Élő Logok")
-        st.caption("Itt részletesen tesztelheted a keresési logikát, megtekintheted a lefutási naplót, és kimásolhatod a jelentést.")
+        st.markdown("### 🛠️ Rendszer Diagnosztika, Hiba-Backlog és Élő Logok")
+        st.caption("Perzisztens incidens-nyilvántartás (stack trace-szel és javaslatokkal), keresési diagnosztika és élő napló.")
 
         diag_service = DiagnosticService(orchestrator=orchestrator)
         health = diag_service.get_system_health()
+        backlog_svc = get_error_backlog()
+        b_summary = backlog_svc.get_summary_counts()
 
         # 1. Rendszerinformációk sáv
-        c_p1, c_p2, c_p3, c_p4 = st.columns(4)
+        c_p1, c_p2, c_p3, c_p4, c_p5 = st.columns(5)
         with c_p1:
             st.metric("🐍 Python PID", f"{health['python']['pid']}")
         with c_p2:
@@ -3078,10 +3556,148 @@ def main():
             st.metric("🌐 nCore", health["services"]["ncore"]["status"])
         with c_p4:
             st.metric("📥 qBittorrent", "OK" if health["services"]["qbittorrent"]["connected"] else "HIBA")
+        with c_p5:
+            plex_st = "OK" if health["services"]["plex"]["connected"] else "-"
+            jf_st = "OK" if health["services"].get("jellyfin", {}).get("connected") else "-"
+            st.metric("🖥️ Médiaszerverek", f"Plex:{plex_st} | JF:{jf_st}")
 
         st.markdown("---")
 
-        # 2. Részletes Keresési Diagnosztika
+        # 2. Perzisztens Hiba-Backlog és Incidens-Napló
+        st.markdown("#### 📋 Részletes Hiba-Backlog és Incidens-Napló")
+        bm1, bm2, bm3, bm4 = st.columns(4)
+        bm1.metric("Nyitott Hibák / Kritikus", f"{b_summary['errors_unresolved']} db")
+        bm2.metric("Nyitott Figyelmeztetések", f"{b_summary['warnings_unresolved']} db")
+        bm3.metric("Összes Rögzített Incidens", f"{b_summary['total']} db")
+        bm4.metric("Megoldott / Lezárt", f"{b_summary['resolved']} db")
+
+        bf1, bf2, bf3, bf4 = st.columns([1.2, 1.4, 1.3, 2.0])
+        with bf1:
+            sev_filter = st.selectbox(
+                "Súlyosság",
+                options=["ALL", "CRITICAL", "ERROR", "WARNING"],
+                format_func=lambda s: "Összes súlyosság" if s == "ALL" else s,
+                key="backlog_sev_filter",
+            )
+        with bf2:
+            cat_filter = st.selectbox(
+                "Komponens",
+                options=[
+                    "ALL", "nCore", "qBittorrent", "Plex", "Jellyfin",
+                    "Médiaszerver", "Fájlmozgatás & Lemez", "Felirat", "AI Fordító", "Radar", "TMDB", "Rendszer / Vezérlő",
+                ],
+                format_func=lambda c: "Összes komponens" if c == "ALL" else c,
+                key="backlog_cat_filter",
+            )
+        with bf3:
+            status_filter = st.selectbox(
+                "Állapot",
+                options=["unresolved", "all"],
+                format_func=lambda v: "Csak nyitott (megoldatlan)" if v == "unresolved" else "Összes bejegyzés",
+                key="backlog_status_filter",
+            )
+        with bf4:
+            search_backlog_q = st.text_input(
+                "Keresés a backlogban",
+                placeholder="Szűrés szöveg, filmcím vagy fájl alapján...",
+                key="backlog_search_q",
+            )
+
+        ba1, ba2, ba3, ba4, ba5 = st.columns(5)
+        with ba1:
+            if st.button("✅ Összes megoldva", key="btn_bl_resolve_all", use_container_width=True):
+                cnt = backlog_svc.mark_all_resolved()
+                st.success(f"{cnt} db incidens megjelölve megoldottként.")
+                st.rerun()
+        with ba2:
+            if st.button("🧹 Megoldottak törlése", key="btn_bl_clear_res", use_container_width=True):
+                cnt = backlog_svc.clear_resolved()
+                st.info(f"{cnt} db megoldott bejegyzés törölve.")
+                st.rerun()
+        with ba3:
+            if st.button("🗑️ Backlog ürítése", key="btn_bl_clear_all", use_container_width=True):
+                backlog_svc.clear_all()
+                st.info("A hiba-backlog kiürítve.")
+                st.rerun()
+        with ba4:
+            st.download_button(
+                "📥 Jelentés (.md)",
+                data=backlog_svc.export_as_markdown(),
+                file_name="ncore_error_backlog.md",
+                mime="text/markdown",
+                use_container_width=True,
+                key="btn_dl_bl_md",
+            )
+        with ba5:
+            st.download_button(
+                "📥 Backlog (.json)",
+                data=backlog_svc.export_as_json(),
+                file_name="error_backlog.json",
+                mime="application/json",
+                use_container_width=True,
+                key="btn_dl_bl_json",
+            )
+
+        filtered_incidents = backlog_svc.get_incidents(
+            severity=sev_filter,
+            category=cat_filter,
+            unresolved_only=(status_filter == "unresolved"),
+            search_query=search_backlog_q,
+        )
+
+        if not filtered_incidents:
+            st.success("Nincs megjeleníthető nyitott hiba vagy figyelmeztetés a kiválasztott szűrőkkel.")
+        else:
+            st.caption(f"Megjelenítve: {min(len(filtered_incidents), 50)} / {len(filtered_incidents)} találat (legfrissebb elöl)")
+            for inc in filtered_incidents[:50]:
+                inc_id = inc.get("incident_id", "")
+                sev = inc.get("severity", "ERROR")
+                cat = inc.get("category", "Rendszer")
+                occ = inc.get("occurrences", 1)
+                resolved_flag = inc.get("resolved", False)
+                short_msg = (inc.get("message") or "").splitlines()[0][:90]
+                sev_icon = "🔴" if sev in ("ERROR", "CRITICAL") else "🟠"
+                stat_tag = "✅ [MEGOLDVA] " if resolved_flag else ""
+                media_tag = f" [{inc['media_title']}]" if inc.get("media_title") else ""
+                header_txt = (
+                    f"{sev_icon} {stat_tag}[{sev}] {cat}{media_tag} • {occ}x "
+                    f"({inc.get('last_seen', '')}) — {short_msg}"
+                )
+                with st.expander(header_txt, expanded=(not resolved_flag and sev in ("ERROR", "CRITICAL") and occ >= 1 and inc == filtered_incidents[0])):
+                    st.markdown(
+                        f"**Incidens ID:** `{inc_id}` &bull; **Első észlelés:** `{inc.get('first_seen')}` &bull; "
+                        f"**Utolsó észlelés:** `{inc.get('last_seen')}` &bull; **Előfordulások:** `{occ} db`"
+                    )
+                    if inc.get("source_location"):
+                        st.caption(f"Forráshely: `{inc['source_location']}`" + (f" | Kivétel: `{inc['exception_type']}`" if inc.get("exception_type") else ""))
+                    st.markdown(f"**Teljes üzenet:**\n\n{inc.get('message', '')}")
+                    if inc.get("hint"):
+                        st.info(f"**Javasolt megoldás:** {inc['hint']}")
+                    if inc.get("traceback"):
+                        st.markdown("**Részletes Stack Trace:**")
+                        st.code(inc["traceback"], language="python")
+                    if inc.get("context"):
+                        st.markdown("**Futásidejű kontextus:**")
+                        st.json(inc["context"])
+
+                    act_c1, act_c2, _ = st.columns([1.5, 1.2, 3])
+                    with act_c1:
+                        if not resolved_flag:
+                            if st.button("✅ Megoldva", key=f"bl_res_{inc_id}", use_container_width=True):
+                                backlog_svc.mark_resolved(inc_id, True)
+                                st.rerun()
+                        else:
+                            if st.button("↩️ Újranyitás", key=f"bl_reopen_{inc_id}", use_container_width=True):
+                                backlog_svc.mark_resolved(inc_id, False)
+                                st.rerun()
+                    with act_c2:
+                        if st.button("🗑️ Törlés", key=f"bl_del_{inc_id}", use_container_width=True):
+                            backlog_svc.remove_incident(inc_id)
+                            st.rerun()
+
+        st.markdown("---")
+
+        # 3. Részletes Keresési Diagnosztika
         st.markdown("#### 🧪 Keresési és Elemzési Folyamat Tesztelése")
         st.write("Írj be egy film vagy sorozat címet a teljes lefutási lánc (TMDB -> nCore -> Szűrés -> Pontozás) vizsgálatához:")
 

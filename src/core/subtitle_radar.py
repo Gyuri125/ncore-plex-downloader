@@ -236,9 +236,14 @@ class SubtitleRadarManager:
                                     shutil.copy2(sub_path, dest_sub_simple)
                                 final_sub_path = dest_sub_simple
 
-                        # Plex könyvtár azonnali frissítése
+                        # Médiaszerver(ek) könyvtárának azonnali frissítése
                         m_type = "movie" if media_item.media_type == MediaType.MOVIE else "show"
-                        orchestrator.plex_service.refresh_library(media_type=m_type)
+                        from src.services.media_server_manager import MediaServerManager
+                        ms = getattr(orchestrator, "media_server", None)
+                        if isinstance(ms, MediaServerManager):
+                            ms.refresh_library(media_type=m_type)
+                        else:
+                            orchestrator.plex_service.refresh_library(media_type=m_type)
 
                     # Állapot frissítése resolved-re
                     item_data["status"] = "resolved"
@@ -265,6 +270,66 @@ class SubtitleRadarManager:
                     })
                     logger.info(f"🎉 Felirat-Radar siker: '{media_item.title_hu}' felirata megérkezett ({source_name})!")
                 else:
+                    # 4. lépcső: Automatikus AI feliratfordító fallback (ha nincs még megkísérelve)
+                    ai_sub = getattr(orchestrator, "ai_subtitle_service", None)
+                    s_cfg = getattr(orchestrator, "settings", None)
+                    if (
+                        ai_sub is not None
+                        and s_cfg is not None
+                        and bool(getattr(s_cfg, "AI_SUBTITLER_ENABLED", True))
+                        and bool(getattr(s_cfg, "AI_SUBTITLER_AUTO_FALLBACK", True))
+                        and not item_data.get("ai_attempted", False)
+                        and dest_folder_str
+                        and Path(dest_folder_str).exists()
+                        and ai_sub.is_ready_for_translation()
+                    ):
+                        item_data["ai_attempted"] = True
+                        ai_res = ai_sub.generate_for_video_or_folder(
+                            target_path=Path(dest_folder_str),
+                            media_item=media_item,
+                            release=release,
+                            allow_whisper=bool(getattr(s_cfg, "AI_SUBTITLER_ALLOW_WHISPER_STT", False)),
+                        )
+                        if ai_res.get("success") and ai_res.get("subtitle_path"):
+                            ai_sub_path = Path(ai_res["subtitle_path"])
+                            ai_src = ai_res.get("source", "Gemini AI Fordító")
+                            m_type = "movie" if media_item.media_type == MediaType.MOVIE else "show"
+                            from src.services.media_server_manager import MediaServerManager
+                            ms = getattr(orchestrator, "media_server", None)
+                            if isinstance(ms, MediaServerManager):
+                                ms.refresh_library(media_type=m_type)
+                            else:
+                                orchestrator.plex_service.refresh_library(media_type=m_type)
+
+                            item_data["status"] = "resolved"
+                            item_data["resolved_at"] = datetime.now().isoformat()
+                            item_data["subtitle_path"] = str(ai_sub_path)
+                            item_data["found_source"] = ai_src
+
+                            task_id = item_data.get("task_id")
+                            if task_id and task_id in orchestrator._tasks:
+                                task = orchestrator._tasks[task_id]
+                                task["has_subtitle"] = True
+                                task["subtitle_path"] = str(ai_sub_path)
+                                task["subtitle_info"] = {
+                                    "source": ai_src,
+                                    "file_name": ai_sub_path.name,
+                                    "language": "hu",
+                                    "release_name": release.title,
+                                    "is_ai_generated": True,
+                                }
+                                orchestrator._save_state()
+
+                            hits.append({
+                                "radar_id": item_data.get("radar_id"),
+                                "title": media_item.title_hu or media_item.title_en,
+                                "release_title": release.title,
+                                "source": ai_src,
+                                "subtitle_path": str(ai_sub_path),
+                            })
+                            logger.info(f"Felirat-Radar AI siker: '{media_item.title_hu}' magyar felirata elkészült ({ai_src})!")
+                            continue
+
                     item_data["last_checked_at"] = datetime.now().isoformat()
 
             except Exception as e:

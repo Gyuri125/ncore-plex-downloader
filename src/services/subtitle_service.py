@@ -481,6 +481,174 @@ class SubtitleService:
             return None
 
     @staticmethod
+    def is_probably_hungarian_srt(text: str) -> bool:
+        """
+        Eldönti az SRT szöveg tartalmáról, hogy nagy valószínűséggel magyar nyelvű-e.
+        Figyelembe veszi a magyar-specifikus ékezeteket (ő, ű) és gyakori magyar szavakat.
+        """
+        if not text or not text.strip():
+            return False
+        sample = text[:12000]
+        hun_chars = len(re.findall(r"[őűŐŰ]", sample))
+        if hun_chars >= 2:
+            return True
+        hun_words = len(
+            re.findall(
+                r"\b(hogy|nem|van|egy|ezt|igen|csak|már|volt|lesz|vagyok|kell|szerintem|miért|tudom|vagy)\b",
+                sample,
+                re.IGNORECASE,
+            )
+        )
+        accent_chars = len(re.findall(r"[áéíóöúüÁÉÍÓÖÚÜ]", sample))
+        return hun_words >= 3 or (hun_words >= 1 and accent_chars >= 6)
+
+    @staticmethod
+    def is_definitely_foreign_srt(text: str, filename: str = "") -> bool:
+        """
+        Megállapítja, hogy egy feliratfájl egyértelműen nem magyar (idegen nyelvű).
+        Rövid, 1-szavas tesztszövegek esetén (pl. 'Test'/'Teszt') False-szal tér vissza
+        a meglévő egységtesztek kompatibilitásához.
+        """
+        fn_l = (filename or "").lower()
+        sample = (text or "")[:12000]
+        is_hun_text = SubtitleService.is_probably_hungarian_srt(sample)
+        if is_hun_text:
+            return False
+
+        is_foreign_name = bool(
+            re.search(
+                r"(?:^|[._\-\s])(english|eng|en|french|fre|fra|german|ger|deu|spanish|spa|italian|ita)(?:[._\-\s]|$)",
+                fn_l,
+            )
+        )
+        is_hun_name = bool(re.search(r"(?:^|[._\-\s])(hungarian|hun|magyar|hu)(?:[._\-\s]|$)", fn_l))
+
+        en_hits = len(
+            re.findall(
+                r"\b(the|you|and|that|what|this|have|with|from|your|know|going|here|where|there|"
+                r"would|could|should|about|right|think|want|never|something|nothing|because|please|sorry)\b",
+                sample,
+                re.IGNORECASE,
+            )
+        )
+
+        if is_foreign_name:
+            return True
+        if is_hun_name and en_hits < 5:
+            return False
+        if en_hits >= 3:
+            return True
+
+        # Legalább 3 időzített SRT blokk vagy >=120 betűkarakter esetén, 0 magyar jellel -> idegen nyelvű
+        block_count = len(re.findall(r"-->", sample))
+        letter_count = len(re.findall(r"[a-zA-Z]", sample))
+        if (block_count >= 3 or letter_count >= 120) and not re.search(r"[őűŐŰáéíóöúüÁÉÍÓÖÚÜ]", sample):
+            return True
+
+        return False
+
+    def search_english_subtitle(
+        self,
+        media_item: MediaItem,
+        release: TorrentRelease,
+        destination_dir: Path,
+        video_path: Optional[Path] = None,
+    ) -> Optional[Path]:
+        """
+        Angol forrásfelirat letöltése az AI fordító számára (OpenSubtitles vagy Feliratok.eu),
+        amikor még nincs magyar felirat és a videó nem tartalmaz beágyazott szöveges sávot.
+        """
+        destination_dir.mkdir(parents=True, exist_ok=True)
+        stem = video_path.stem if video_path is not None else re.sub(r'[\\/*?:"<>|]', "", release.title).strip()
+        target_path = destination_dir / f"{stem}.en.srt"
+
+        # 1. OpenSubtitles angol keresés (ha van API kulcs)
+        if self.os_api_key:
+            headers = {
+                "Api-Key": self.os_api_key,
+                "User-Agent": "NcorePlexAutoDownloader v1.0",
+            }
+            params: dict = {"languages": "en"}
+            if media_item.imdb_id:
+                params["imdb_id"] = media_item.imdb_id.lower().replace("tt", "").lstrip("0")
+            else:
+                params["query"] = media_item.title_en or media_item.title_hu
+
+            try:
+                res = self.client.get(f"{self.OPENSUBTITLES_API_URL}/subtitles", params=params, headers=headers)
+                res.raise_for_status()
+                items = res.json().get("data", [])
+                if items:
+                    files = items[0].get("attributes", {}).get("files", [])
+                    file_id = files[0].get("file_id") if files else None
+                    if file_id:
+                        dl_res = self.client.post(
+                            f"{self.OPENSUBTITLES_API_URL}/download",
+                            json={"file_id": file_id},
+                            headers=headers,
+                        )
+                        dl_res.raise_for_status()
+                        dl_url = dl_res.json().get("link")
+                        if dl_url and self._download_single_srt_to_path(dl_url, target_path):
+                            logger.info(f"Angol forrásfelirat letöltve (OpenSubtitles): {target_path.name}")
+                            return target_path
+            except Exception as exc:
+                logger.debug(f"OpenSubtitles angol felirat keresési hiba: {exc}")
+
+        # 2. Fallback: Feliratok.eu angol nyelvű keresés
+        queries = [q.strip() for q in [media_item.title_en, getattr(media_item, "original_title", None), media_item.title_hu] if q and q.strip()]
+        for q in dict.fromkeys(queries):
+            try:
+                res = self.client.get(self.FELIRATOK_EU_URL, params={"search": q, "nyelv": "Angol"})
+                res.raise_for_status()
+                soup = BeautifulSoup(res.text, "lxml")
+                letolt_links = soup.find_all("a", href=re.compile(r"action=letolt(?:es)?"))
+                candidates = []
+                for link in letolt_links:
+                    href = link["href"]
+                    full_url = href if href.startswith("http") else f"https://feliratok.eu/{href.lstrip('/')}"
+                    row = link.find_parent("tr")
+                    fnev_match = re.search(r"fnev=([^&]+)", href)
+                    fnev = fnev_match.group(1) if fnev_match else ""
+                    candidates.append({"text": f"{fnev} {row.text.strip() if row else link.text.strip()}".strip(), "url": full_url})
+                best = self._pick_best_subtitle_match(candidates, release.title, expected_year=media_item.year, media_item=media_item)
+                if best and self._download_single_srt_to_path(best["url"], target_path, referer="https://feliratok.eu/index.php"):
+                    logger.info(f"Angol forrásfelirat letöltve (Feliratok.eu): {target_path.name}")
+                    return target_path
+            except Exception as exc:
+                logger.debug(f"Feliratok.eu angol felirat keresési hiba ('{q}'): {exc}")
+
+        return None
+
+    def _download_single_srt_to_path(
+        self, subtitle_url: str, target_path: Path, referer: Optional[str] = None
+    ) -> bool:
+        """Letölt egy felirat URL-t (ha ZIP, kibontja az első .srt-t) és UTF-8-ban menti."""
+        try:
+            headers = {"Referer": referer} if referer else None
+            response = self.client.get(subtitle_url, headers=headers)
+            response.raise_for_status()
+            raw_bytes = response.content
+
+            if raw_bytes.startswith(b"PK\x03\x04"):
+                import io
+                import zipfile
+                with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
+                    srt_entries = [n for n in zf.namelist() if n.lower().endswith(".srt") and not n.startswith("__MACOSX")]
+                    if not srt_entries:
+                        return False
+                    raw_bytes = zf.read(srt_entries[0])
+
+            text_content = self._decode_hungarian_text(raw_bytes)
+            if not text_content.strip():
+                return False
+            target_path.write_text(text_content, encoding="utf-8")
+            return True
+        except Exception as exc:
+            logger.debug(f"Hiba a forrásfelirat letöltésekor ({subtitle_url}): {exc}")
+            return False
+
+    @staticmethod
     def _decode_hungarian_text(raw_bytes: bytes) -> str:
         """
         Biztosítja a magyar ékezetes karakterek (ő, ű, ő, ű, á, é, í, ó, ö, ú, ü)
